@@ -1,0 +1,678 @@
+import AppKit
+import Carbon.HIToolbox
+import Speech
+
+// MARK: - Launch options and logging (debug / self-test hooks)
+
+struct LaunchOptions {
+    var scriptPath: String?
+    var audioFile: String?       // run a recorded file through the recogniser instead of the microphone
+    var logPath: String?
+    var snapshotPath: String?    // render the window to a PNG, then keep running (or exit with --exit-after)
+    var cursor: Int?
+    var frame: NSRect?
+    var showToolbar = false
+    var captureVisible = false
+    var exitAfter: Double?
+    var mode: String?               // camera | screen | both
+    var recordSeconds: Double?      // start a recording by itself, stop it after this long, then quit
+    var outputPath: String?         // where that recording goes (instead of the Movies folder)
+    var countdown: Int?
+    var studioSnapshotPath: String?
+    var noStudio = false
+    var bubbleTest = false          // camera bubble is a flat colour and the camera is never opened
+    var marker = false              // script panel is a flat green, so captures can be checked by colour
+
+    var isDebug: Bool {
+        snapshotPath != nil || audioFile != nil || exitAfter != nil || scriptPath != nil || mode != nil
+            || recordSeconds != nil || outputPath != nil || studioSnapshotPath != nil || noStudio || bubbleTest || marker
+    }
+
+    static func parse(_ arguments: [String]) -> LaunchOptions {
+        var options = LaunchOptions()
+        var i = 1
+        func value() -> String? {
+            i += 1
+            return i < arguments.count ? arguments[i] : nil
+        }
+        while i < arguments.count {
+            switch arguments[i] {
+            case "--script": options.scriptPath = value()
+            case "--audio-file": options.audioFile = value()
+            case "--log": options.logPath = value()
+            case "--snapshot": options.snapshotPath = value()
+            case "--cursor": options.cursor = value().flatMap { Int($0) }
+            case "--exit-after": options.exitAfter = value().flatMap { Double($0) }
+            case "--frame":
+                let parts = (value() ?? "").split(separator: ",").compactMap { Double($0) }
+                if parts.count == 4 { options.frame = NSRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3]) }
+            case "--toolbar": options.showToolbar = true
+            case "--capture-visible": options.captureVisible = true
+            case "--mode": options.mode = value()
+            case "--record": options.recordSeconds = value().flatMap { Double($0) }
+            case "--out": options.outputPath = value()
+            case "--countdown": options.countdown = value().flatMap { Int($0) }
+            case "--studio-snapshot": options.studioSnapshotPath = value()
+            case "--no-studio": options.noStudio = true
+            case "--bubble-test": options.bubbleTest = true
+            case "--marker": options.marker = true
+            default: break
+            }
+            i += 1
+        }
+        return options
+    }
+}
+
+enum Log {
+    static var path: String?
+
+    static func write(_ line: String) {
+        guard let path, let data = String(format: "%9.3f  ", ProcessInfo.processInfo.systemUptime).appending(line + "\n").data(using: .utf8) else { return }
+        if let handle = FileHandle(forWritingAtPath: path) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            handle.closeFile()
+        } else {
+            FileManager.default.createFile(atPath: path, contents: data)
+        }
+    }
+}
+
+// MARK: - Panel
+
+/// Borderless floating panel: stays above every app and Space, never takes focus from the app
+/// being demoed, and can still become key when the script editor needs the keyboard.
+final class PrompterPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect      // allow parking it right under the camera, over the menu bar
+    }
+
+    /// The panel can be key while another app is active, when that app's menu bar is the one on
+    /// screen, so the editing shortcuts are routed by hand.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) { return true }
+        guard event.type == .keyDown, let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        var action: Selector?
+        if modifiers == .command {
+            switch key {
+            case "x": action = #selector(NSText.cut(_:))
+            case "c": action = #selector(NSText.copy(_:))
+            case "v": action = #selector(NSText.paste(_:))
+            case "a": action = #selector(NSText.selectAll(_:))
+            case "z": action = Selector(("undo:"))
+            case "q": action = #selector(NSApplication.terminate(_:))
+            default: break
+            }
+        } else if modifiers == [.command, .shift], key == "z" {
+            action = Selector(("redo:"))
+        }
+        guard let action else { return false }
+        return NSApp.sendAction(action, to: nil, from: self)
+    }
+}
+
+// MARK: - Controller
+
+final class PrompterController: NSObject {
+    private enum Key {
+        static let fontSize = "fontSize"
+        static let opacity = "opacity"
+        static let showCues = "showCues"
+        static let locale = "locale"
+        static let scriptName = "scriptName"
+        static let frameName = "ScriptReaderPanel"
+    }
+
+    private let options: LaunchOptions
+    private let panel: PrompterPanel
+    private let view: PrompterView
+    private let speech = SpeechEngine()
+    private let defaults = UserDefaults.standard
+
+    private var rawScript = ""
+    private var script = Script()
+    private var tracker = Tracker(tokens: [])
+    private var hints: [String]?
+    private var fontSize: CGFloat
+    private var opacity: CGFloat
+    private var showCues: Bool
+    private var captureHidden: Bool
+    private var clickThrough = false
+    private var lastHeard = ""
+    private var paceSamples: [(time: TimeInterval, cursor: Int)] = []
+    private var scriptName = "Welcome"
+
+    /// Recording belongs to the app, not the panel; the panel's record button and hotkey ask for it.
+    var onToggleRecording: (() -> Void)?
+    var onScriptChanged: (() -> Void)?
+    var onVisibilityChanged: (() -> Void)?
+
+    private static let opacityLevels: [CGFloat] = [0.65, 0.78, 0.90, 1.0]
+
+    // MARK: Lifecycle
+
+    init(options: LaunchOptions) {
+        self.options = options
+        Log.path = options.logPath
+        fontSize = CGFloat(defaults.object(forKey: Key.fontSize) as? Double ?? 30)
+        opacity = CGFloat(defaults.object(forKey: Key.opacity) as? Double ?? 0.90)
+        showCues = defaults.object(forKey: Key.showCues) as? Bool ?? true
+        captureHidden = !options.captureVisible
+
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = NSSize(width: min(780, screen.width - 80), height: 290)
+        let frame = options.frame ?? NSRect(x: screen.midX - size.width / 2, y: screen.maxY - size.height - 10,
+                                            width: size.width, height: size.height)
+        panel = PrompterPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable],
+                              backing: .buffered, defer: false)
+        view = PrompterView(frame: NSRect(origin: .zero, size: frame.size), fontSize: fontSize, backgroundOpacity: opacity)
+        super.init()
+
+        panel.contentView = view
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isFloatingPanel = true
+        panel.level = .statusBar          // after isFloatingPanel, which would otherwise reset it to .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = true
+        panel.isReleasedWhenClosed = false
+        panel.minSize = NSSize(width: 480, height: 150)
+        panel.contentMinSize = NSSize(width: 480, height: 150)
+        applyCaptureVisibility()
+        if !options.isDebug {
+            panel.setFrameUsingName(Key.frameName)
+            // A frame remembered from a display that is no longer attached would leave the window unreachable.
+            let reachable = NSScreen.screens.contains { screen in
+                let overlap = screen.frame.intersection(panel.frame)
+                return overlap.width >= 120 && overlap.height >= 60
+            }
+            if !reachable { panel.setFrame(frame, display: false) }
+            panel.setFrameAutosaveName(Key.frameName)
+        }
+
+        view.onAction = { [weak self] action in self?.handle(action) }
+        view.setCuesShown(showCues)
+        view.setCaptureHidden(captureHidden)
+        view.setClickThrough(false)
+        view.setRecording(false)
+        if options.showToolbar { view.pinToolbar(true) }
+        if options.marker {
+            let marker = NSView(frame: view.bounds)
+            marker.autoresizingMask = [.width, .height]
+            marker.wantsLayer = true
+            marker.layer?.backgroundColor = NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1).cgColor
+            view.addSubview(marker)
+        }
+
+        speech.localeIdentifier = Self.preferredLocale(defaults.string(forKey: Key.locale))
+        speech.onState = { [weak self] _ in self?.speechStateChanged() }
+        speech.onHypothesis = { [weak self] text in self?.heard(text) }
+        speech.onLevel = { [weak self] level in self?.view.setMicLevel(level) }
+
+        loadInitialScript()
+        if let cursor = options.cursor { tracker.jump(to: cursor) }
+        applyCursor(animated: false)
+        refreshStatus()
+    }
+
+    func show() {
+        panel.orderFrontRegardless()
+        runDebugHooks()
+    }
+
+    func shutDown() {
+        speech.stop()
+    }
+
+    // MARK: What the rest of the app needs from the panel
+
+    var isPanelVisible: Bool { panel.isVisible }
+    var isListening: Bool { speech.isActive }
+
+    var scriptSummary: String {
+        script.words.isEmpty ? "none loaded" : "\(scriptName) \u{00B7} \(script.words.count) words"
+    }
+
+    func toast(_ text: String, seconds: TimeInterval) {
+        view.showToast(text, seconds: seconds)
+    }
+
+    func setRecordingBadge(_ recording: Bool, elapsed: String) {
+        view.setRecording(recording, elapsed: elapsed)
+    }
+
+    /// The capture filter is built from the window list, which only reliably includes shareable
+    /// windows: be shareable for that moment, then go back to whatever the eye button says.
+    func setTemporarilyShareable(_ shareable: Bool) {
+        if shareable { panel.sharingType = .readOnly } else { applyCaptureVisibility() }
+    }
+
+    func registerHotKeys() {
+        let bindings: [(String, Int, () -> Void)] = [
+            ("L", kVK_ANSI_L, { [weak self] in self?.toggleListening() }),
+            ("\u{2191}", kVK_UpArrow, { [weak self] in self?.moveSentence(-1) }),
+            ("\u{2193}", kVK_DownArrow, { [weak self] in self?.moveSentence(1) }),
+            ("R", kVK_ANSI_R, { [weak self] in self?.restart() }),
+            ("H", kVK_ANSI_H, { [weak self] in self?.toggleVisible() }),
+            ("T", kVK_ANSI_T, { [weak self] in self?.toggleClickThrough() }),
+            ("S", kVK_ANSI_S, { [weak self] in self?.onToggleRecording?() }),
+        ]
+        var taken: [String] = []
+        for (name, keyCode, handler) in bindings where !HotKeyCenter.shared.register(keyCode: keyCode, handler: handler) {
+            taken.append(name)
+        }
+        Log.write("hotkeys registered; unavailable: \(taken)")
+        if !taken.isEmpty {
+            // Another app already owns these combinations; the toolbar buttons still work.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.view.showToast("Shortcut \u{2303}\u{2325}\u{2318}\(taken.joined(separator: "/")) is taken by another app", seconds: 5)
+            }
+        }
+    }
+
+    private static func preferredLocale(_ stored: String?) -> String {
+        if let stored, !stored.isEmpty { return stored }
+        let current = Locale.current
+        if current.language.languageCode?.identifier == "en", SFSpeechRecognizer(locale: current) != nil {
+            return current.identifier.replacingOccurrences(of: "_", with: "-")
+        }
+        return "en-US"
+    }
+
+    // MARK: Actions
+
+    private func handle(_ action: PrompterAction) {
+        Log.write("action \(action)")
+        switch action {
+        case .toggleListening: toggleListening()
+        case .restart: restart()
+        case .moveSentence(let delta): moveSentence(delta)
+        case .jumpToWord(let word): setCursor(script.cursor(forWord: word))
+        case .fontDelta(let delta): adjustFont(delta)
+        case .cycleOpacity: cycleOpacity()
+        case .toggleCues: toggleCues()
+        case .toggleClickThrough: toggleClickThrough()
+        case .toggleCaptureHidden: toggleCaptureHidden()
+        case .toggleRecording: onToggleRecording?()
+        case .openFile: chooseFile()
+        case .pasteScript: pasteScript()
+        case .toggleEditor: toggleEditor()
+        case .quit: NSApp.terminate(nil)
+        case .dropFile(let url): openFile(url)
+        case .dropText(let text): loadScript(text, announce: "Script loaded")
+        }
+    }
+
+    func toggleListening() {
+        if speech.isActive {
+            speech.stop()
+            return
+        }
+        guard !tracker.tokens.isEmpty else {
+            view.showToast("Load a script first")
+            return
+        }
+        if view.isEditing { toggleEditor() }
+        if tracker.cursor >= tracker.tokens.count { setCursor(0) }
+        if hints == nil { hints = vocabularyHints() }
+        speech.contextualStrings = hints ?? []
+        speech.start()
+    }
+
+    private func restart() {
+        setCursor(0)
+    }
+
+    private func moveSentence(_ delta: Int) {
+        guard !script.sentences.isEmpty else { return }
+        let word = script.wordIndex(forCursor: tracker.cursor)
+        let count = script.sentences.count
+        let current = word < script.words.count ? script.words[word].sentence : count
+        var target = delta > 0 ? current + 1 : current
+        func cursor(_ sentence: Int) -> Int {
+            sentence >= count ? tracker.tokens.count : script.cursor(forWord: script.sentences[max(0, sentence)].lowerBound)
+        }
+        // "Previous" first returns to the start of this sentence, then steps back a sentence.
+        if delta < 0, cursor(target) >= tracker.cursor { target -= 1 }
+        setCursor(cursor(max(0, min(count, target))))
+    }
+
+    func adjustFont(_ delta: CGFloat) {
+        fontSize = max(16, min(80, fontSize + delta))
+        defaults.set(Double(fontSize), forKey: Key.fontSize)
+        view.setFontSize(fontSize)
+    }
+
+    private func cycleOpacity() {
+        let levels = Self.opacityLevels
+        let index = levels.firstIndex { $0 > opacity + 0.01 } ?? 0
+        opacity = levels[index]
+        defaults.set(Double(opacity), forKey: Key.opacity)
+        view.setBackgroundOpacity(opacity)
+    }
+
+    private func toggleCues() {
+        showCues.toggle()
+        defaults.set(showCues, forKey: Key.showCues)
+        view.setCuesShown(showCues)
+        rebuildScript(keepPosition: true)
+    }
+
+    private func toggleClickThrough() {
+        clickThrough.toggle()
+        panel.ignoresMouseEvents = clickThrough
+        view.setClickThrough(clickThrough)
+        Log.write("clickThrough=\(clickThrough)")
+        view.showToast(clickThrough ? "Click-through on \u{2014} \u{2303}\u{2325}\u{2318}T to turn it off" : "Click-through off")
+    }
+
+    private func toggleCaptureHidden() {
+        captureHidden.toggle()
+        applyCaptureVisibility()
+        view.setCaptureHidden(captureHidden)
+        view.showToast(captureHidden ? "Hidden from screen recordings" : "Now VISIBLE in screen recordings")
+    }
+
+    private func applyCaptureVisibility() {
+        panel.sharingType = captureHidden ? .none : .readOnly
+    }
+
+    func toggleVisible() {
+        if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
+        Log.write("visible=\(panel.isVisible)")
+        onVisibilityChanged?()
+    }
+
+    func reveal() {
+        panel.orderFrontRegardless()
+        onVisibilityChanged?()
+    }
+
+    // MARK: Cursor
+
+    private func setCursor(_ cursor: Int) {
+        tracker.jump(to: cursor)
+        speech.resetHypothesis()      // words heard before a manual jump must not drag the cursor back
+        paceSamples.removeAll()
+        lastHeard = ""
+        view.setHeard("")
+        applyCursor(animated: true)
+        refreshStatus()
+        Log.write("cursor set to \(tracker.cursor)/\(tracker.tokens.count) (word \(script.wordIndex(forCursor: tracker.cursor)))")
+    }
+
+    private func applyCursor(animated: Bool) {
+        view.setProgress(word: script.wordIndex(forCursor: tracker.cursor), animated: animated)
+    }
+
+    private func heard(_ text: String) {
+        let before = tracker.cursor
+        let tail = TextNormalizer.tokens(String(text.suffix(220)))
+        if tracker.update(hypothesisTail: tail) {
+            notePace()
+            applyCursor(animated: true)
+            Log.write("cursor \(before) -> \(tracker.cursor)/\(tracker.tokens.count)   heard: \u{2026}\(text.suffix(60))")
+        }
+        lastHeard = String(text.suffix(70))
+        view.setHeard(lastHeard)
+        refreshStatus()
+    }
+
+    // MARK: Status
+
+    private func speechStateChanged() {
+        if case .failed(let message) = speech.state {
+            Log.write("speech failed: \(message)")
+            view.showToast(message, seconds: 7)       // the status line is only visible on hover
+        }
+        if speech.state == .listening {
+            Log.write("listening (\(speech.localeIdentifier), \(speech.usesOnDeviceRecognition ? "on-device" : "server"))")
+        }
+        refreshStatus()
+    }
+
+    private func refreshStatus() {
+        var text: String
+        var warning = false
+        switch speech.state {
+        case .idle: text = "Paused"
+        case .starting: text = "Starting\u{2026}"
+        case .listening: text = "Listening"
+        case .failed(let message):
+            text = message
+            warning = true
+        }
+        if !warning {
+            let remaining = tracker.tokens.count - tracker.cursor
+            if tracker.tokens.isEmpty {
+                text = "No script \u{2014} drop a file here or paste one"
+            } else if remaining <= 0 {
+                text += " \u{00B7} end of script"
+            } else {
+                let seconds = Int((Double(remaining) / wordsPerSecond()).rounded())
+                text += String(format: " \u{00B7} %d:%02d left", seconds / 60, seconds % 60)
+            }
+        }
+        view.setStatus(text, warning: warning)
+        view.setListening(speech.state == .listening, failed: warning)
+    }
+
+    private func notePace() {
+        let now = ProcessInfo.processInfo.systemUptime
+        paceSamples.append((now, tracker.cursor))
+        paceSamples.removeAll { now - $0.time > 25 }
+    }
+
+    /// Reading pace over the last few seconds, falling back to ~155 words per minute.
+    private func wordsPerSecond() -> Double {
+        guard let first = paceSamples.first, let last = paceSamples.last else { return 2.6 }
+        let elapsed = last.time - first.time
+        let advanced = Double(last.cursor - first.cursor)
+        guard elapsed > 5, advanced > 10 else { return 2.6 }
+        return min(4.5, max(1.2, advanced / elapsed))
+    }
+
+    // MARK: Script loading
+
+    private var savedScriptURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return support.appendingPathComponent("Script Reader", isDirectory: true).appendingPathComponent("last-script.txt")
+    }
+
+    private func loadInitialScript() {
+        if let path = options.scriptPath, let text = Self.readText(URL(fileURLWithPath: path)) {
+            rawScript = text
+            scriptName = URL(fileURLWithPath: path).lastPathComponent
+        } else if !options.isDebug, let saved = try? String(contentsOf: savedScriptURL, encoding: .utf8), !saved.isEmpty {
+            rawScript = saved
+            scriptName = defaults.string(forKey: Key.scriptName) ?? "Last script"
+        } else {
+            rawScript = Self.welcomeScript
+        }
+        rebuildScript(keepPosition: false)
+    }
+
+    private func loadScript(_ text: String, announce: String?) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            view.showToast("That script is empty")
+            return
+        }
+        rawScript = text
+        scriptName = announce ?? scriptName
+        if scriptName == "Pasted" || scriptName == "Script loaded" { scriptName = "Pasted script" }
+        if scriptName == "Script updated" { scriptName = "Edited script" }
+        rebuildScript(keepPosition: false)
+        if !options.isDebug {
+            defaults.set(scriptName, forKey: Key.scriptName)
+            try? FileManager.default.createDirectory(at: savedScriptURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? text.write(to: savedScriptURL, atomically: true, encoding: .utf8)
+        }
+        if let announce {
+            view.showToast("\(announce) \u{00B7} \(script.words.count) words")
+        }
+    }
+
+    private func rebuildScript(keepPosition: Bool) {
+        let previous = tracker.cursor
+        script = ScriptParser.parse(rawScript, showCues: showCues)
+        tracker = Tracker(tokens: script.tokenStrings)
+        if keepPosition { tracker.jump(to: previous) }      // cues are never tokens, so positions survive
+        hints = nil
+        paceSamples.removeAll()
+        view.setScript(script, word: script.wordIndex(forCursor: tracker.cursor))
+        if speech.isActive {
+            hints = vocabularyHints()
+            speech.contextualStrings = hints ?? []
+            speech.resetHypothesis()
+        }
+        refreshStatus()
+        onScriptChanged?()
+    }
+
+    func openFile(_ url: URL) {
+        guard let text = Self.readText(url) else {
+            view.showToast("Couldn\u{2019}t read \(url.lastPathComponent) as text")
+            return
+        }
+        loadScript(text, announce: url.lastPathComponent)
+    }
+
+    private static func readText(_ url: URL) -> String? {
+        let richTypes: Set<String> = ["rtf", "rtfd", "doc", "docx", "odt", "html", "htm"]
+        if richTypes.contains(url.pathExtension.lowercased()) {
+            return (try? NSAttributedString(url: url, options: [:], documentAttributes: nil))?.string
+        }
+        guard let data = try? Data(contentsOf: url), data.count < 4_000_000 else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func chooseFile() {
+        let open = NSOpenPanel()
+        open.title = "Open a script"
+        open.message = "Text, Markdown, Word, or a demo-studio script.json"
+        open.allowsMultipleSelection = false
+        open.canChooseDirectories = false
+        open.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        NSApp.activate(ignoringOtherApps: true)
+        open.begin { [weak self] response in
+            guard response == .OK, let url = open.url else { return }
+            self?.openFile(url)
+        }
+    }
+
+    func pasteScript() {
+        guard let text = NSPasteboard.general.string(forType: .string) else {
+            view.showToast("The clipboard has no text")
+            return
+        }
+        if view.isEditing { _ = view.endEditing() }
+        loadScript(text, announce: "Pasted")
+    }
+
+    private func toggleEditor() {
+        if view.isEditing {
+            let text = view.endEditing()
+            if text != rawScript { loadScript(text, announce: "Script updated") }
+        } else {
+            if speech.isActive { speech.stop() }
+            view.beginEditing(rawScript)
+        }
+    }
+
+    /// Names and jargon from the script, handed to the recogniser so it expects them.
+    private func vocabularyHints() -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        func add(_ phrase: String) {
+            let key = phrase.lowercased()
+            guard phrase.count >= 3, result.count < 100, !seen.contains(key) else { return }
+            seen.insert(key)
+            result.append(phrase)
+        }
+        let text = script.display as NSString
+        func core(_ index: Int) -> String {
+            text.substring(with: script.words[index].range).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        }
+
+        // Capitalised runs inside a sentence ("Unity Catalog") and oddly-cased words ("script.json", "DBUs").
+        for sentence in script.sentences {
+            var run: [String] = []
+            func flush() {
+                if run.count >= 2 { add(run.joined(separator: " ")) } else if let only = run.first { add(only) }
+                run.removeAll()
+            }
+            for index in sentence {
+                let raw = text.substring(with: script.words[index].range)
+                let word = core(index)
+                guard let first = word.first else { flush(); continue }
+                if word.dropFirst().contains(where: { $0.isUppercase }) { add(word) }
+                if first.isUppercase, index != sentence.lowerBound {
+                    run.append(word)
+                    if let last = raw.last, !last.isLetter, !last.isNumber { flush() }
+                } else {
+                    flush()
+                }
+            }
+            flush()
+        }
+        // Anything the spell checker doesn't know is probably a product name.
+        let unknown = NSSpellChecker.shared.check(script.display, range: NSRange(location: 0, length: text.length),
+                                                  types: NSTextCheckingResult.CheckingType.spelling.rawValue,
+                                                  options: nil, inSpellDocumentWithTag: 0, orthography: nil, wordCount: nil)
+        for result in unknown {
+            add(text.substring(with: result.range))
+        }
+        return result
+    }
+
+    // MARK: Debug hooks
+
+    private func runDebugHooks() {
+        if let path = options.snapshotPath {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                guard let self, let png = self.view.snapshotPNG() else { return }
+                try? png.write(to: URL(fileURLWithPath: path))
+                Log.write("snapshot written")
+            }
+        }
+        if let audio = options.audioFile {
+            hints = vocabularyHints()
+            speech.contextualStrings = hints ?? []
+            Log.write("transcribing \(audio); \(tracker.tokens.count) tokens; hints: \(hints ?? [])")
+            speech.transcribeFile(URL(fileURLWithPath: audio)) { [weak self] error in
+                guard let self else { return }
+                Log.write("DONE cursor=\(self.tracker.cursor)/\(self.tracker.tokens.count) error=\(error ?? "none")")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
+            }
+        }
+        if let seconds = options.exitAfter {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { NSApp.terminate(nil) }
+        }
+    }
+
+    // MARK: Welcome
+
+    private static let welcomeScript = """
+    # Script Reader
+
+    Welcome to Script Reader. This window floats above everything on your screen, and it is left out of screen recordings.
+
+    [\u{2303}\u{2325}\u{2318}L starts and pauses listening. Lines in brackets like this one are cues for you, and are never tracked.]
+
+    Click the microphone below, then read this out loud. The words you have already said fade away, and the next word lights up, so you always know exactly where you are.
+
+    If you go off script for a moment, nothing happens. Come back, and the highlight picks you up again. If you fluff a line, just say it again from the start of the sentence.
+
+    To load your own script, drop a file onto this window, or copy the text and press the clipboard button. Plain text, Markdown, Word documents, and script.json files all work.
+    """
+}
