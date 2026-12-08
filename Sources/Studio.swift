@@ -144,6 +144,10 @@ final class StudioController: NSObject, NSWindowDelegate {
     var onTogglePanel: (() -> Void)?
     var panelIsVisible: (() -> Bool)?
     var scriptSummary: (() -> String)?
+    /// Action cues: the row that arms them and says what they still need. Set once by the app.
+    var actions: ActionCenter? {
+        didSet { refresh() }
+    }
 
     private let recording: RecordingCoordinator
     private let modeControl = NSSegmentedControl()
@@ -163,6 +167,10 @@ final class StudioController: NSObject, NSWindowDelegate {
     private let revealButton = NSButton(title: "Show in Finder", target: nil, action: nil)
     private let scriptLabel = NSTextField(labelWithString: "")
     private let panelButton = NSButton(title: "Hide Script", target: nil, action: nil)
+    private let actionsRow = NSStackView()
+    private let armButton = NSButton(title: "Arm Actions", target: nil, action: nil)
+    private let checkButton = NSButton(title: "Check Again", target: nil, action: nil)
+    private var readinessLabels: [NSTextField] = []
 
     private static let contentWidth: CGFloat = 640
     private static let margin: CGFloat = 20
@@ -311,6 +319,49 @@ final class StudioController: NSObject, NSWindowDelegate {
         let pasteButton = NSButton(title: "Paste Script", target: nil, action: #selector(pasteScript))
         panelButton.action = #selector(togglePanel)
         addRow(line(scriptLabel, [openButton, pasteButton, panelButton]))
+
+        // Action cues. Only there when the script has any; the window grows and shrinks around it.
+        let actionsSeparator = NSBox()
+        actionsSeparator.boxType = .separator
+        let readinessList = NSStackView()
+        readinessList.orientation = .vertical
+        readinessList.alignment = .leading
+        readinessList.spacing = 4
+        readinessList.setHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        for _ in 0..<4 {
+            let label = NSTextField(labelWithString: "")
+            label.font = .systemFont(ofSize: 12)
+            label.lineBreakMode = .byTruncatingTail
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            readinessLabels.append(label)
+            readinessList.addArrangedSubview(label)
+        }
+        armButton.action = #selector(toggleActions)
+        checkButton.action = #selector(checkActions)
+        for button in [armButton, checkButton] {
+            button.setContentHuggingPriority(.required, for: .horizontal)
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            button.font = .systemFont(ofSize: 12)
+            button.target = self
+        }
+        armButton.toolTip = "Cues written [note -> command] run as you read  (\u{2303}\u{2325}\u{2318}A)"
+        let actionButtons = NSStackView(views: [armButton, checkButton])
+        actionButtons.orientation = .vertical
+        actionButtons.alignment = .trailing
+        actionButtons.spacing = 6
+        let actionsBody = NSStackView(views: [readinessList, actionButtons])
+        actionsBody.spacing = 12
+        actionsBody.alignment = .top
+        actionsRow.orientation = .vertical
+        actionsRow.alignment = .leading
+        actionsRow.spacing = 14
+        actionsRow.addArrangedSubview(actionsSeparator)
+        actionsRow.addArrangedSubview(actionsBody)
+        actionsSeparator.widthAnchor.constraint(equalToConstant: fullWidth).isActive = true
+        actionsBody.widthAnchor.constraint(equalToConstant: fullWidth).isActive = true
+        actionsRow.isHidden = true
+        addRow(actionsRow)
     }
 
     // MARK: Showing
@@ -320,6 +371,7 @@ final class StudioController: NSObject, NSWindowDelegate {
     func show(activate: Bool = true) {
         reloadDevices()
         refresh()
+        actions?.refreshReadiness()
         if window.isMiniaturized { window.deminiaturize(nil) }
         if activate {
             NSApp.activate(ignoringOtherApps: true)
@@ -429,6 +481,35 @@ final class StudioController: NSObject, NSWindowDelegate {
         }
         scriptLabel.stringValue = "Script: \(scriptSummary?() ?? "none")"
         panelButton.title = (panelIsVisible?() ?? true) ? "Hide Script" : "Show Script"
+        refreshActions()
+    }
+
+    private func refreshActions() {
+        let wanted = actions?.hasActionCues ?? false
+        if let actions, wanted {
+            armButton.title = actions.armed ? "Disarm Actions" : "Arm Actions"
+            for (label, line) in zip(readinessLabels, actions.readiness.lines) {
+                switch line.mark {
+                case .yes:
+                    label.stringValue = "\u{2713}  \(line.text)"
+                    label.textColor = .systemGreen
+                case .no:
+                    label.stringValue = "\u{2715}  \(line.text)"
+                    label.textColor = .systemRed
+                case .unknown:
+                    label.stringValue = "\u{2013}  \(line.text)"
+                    label.textColor = .secondaryLabelColor
+                }
+                label.toolTip = line.text
+            }
+        }
+        guard actionsRow.isHidden == wanted else { return }
+        actionsRow.isHidden = !wanted
+        // Fit the window to its content again, keeping the title bar where it is.
+        guard let content = window.contentView else { return }
+        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: content.fittingSize))
+        frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
+        window.setFrame(frame, display: true)
     }
 
     private func refreshPreview(_ mode: RecordingMode) {
@@ -503,6 +584,9 @@ final class StudioController: NSObject, NSWindowDelegate {
             NSWorkspace.shared.open(recording.folder)
         }
     }
+
+    @objc private func toggleActions() { actions?.toggle() }
+    @objc private func checkActions() { actions?.refreshReadiness() }
 
     @objc private func openScript() { onOpenScript?() }
     @objc private func pasteScript() { onPasteScript?() }

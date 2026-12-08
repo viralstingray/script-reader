@@ -11,6 +11,7 @@ enum PrompterAction {
     case toggleClickThrough
     case toggleCaptureHidden
     case toggleRecording
+    case toggleActions
     case openFile
     case pasteScript
     case toggleEditor
@@ -126,6 +127,12 @@ final class PrompterView: NSView {
 
     private let accent = NSColor(srgbRed: 1.00, green: 0.80, blue: 0.16, alpha: 1)
     private let cueTint = NSColor(srgbRed: 0.42, green: 0.80, blue: 1.00, alpha: 1)
+    // Action cues are violet so they never read as plain notes; what became of each one is a colour of its own.
+    private let actionTint = NSColor(srgbRed: 0.78, green: 0.62, blue: 1.00, alpha: 1)
+    private let actionRunningFill = NSColor(srgbRed: 0.50, green: 0.32, blue: 0.92, alpha: 1)
+    private let actionDoneTint = NSColor(srgbRed: 0.40, green: 0.90, blue: 0.55, alpha: 1)
+    private let actionFailedTint = NSColor(srgbRed: 1.00, green: 0.40, blue: 0.38, alpha: 1)
+    private var cueStates: [CueVisual] = []         // one per script.cues element
 
     private let textStorage: NSTextStorage
     private let layoutManager: NSLayoutManager
@@ -143,12 +150,14 @@ final class PrompterView: NSView {
     private let heardLabel = NSTextField(labelWithString: "")
     private let statusDot = NSView()
     private let recordingBadge = NSTextField(labelWithString: "")
+    private let actionsBadge = NSTextField(labelWithString: "")
     private let progressFill = NSView()
     private let toast = NSView()
     private let toastLabel = NSTextField(labelWithString: "")
 
     private var micButton: IconButton!
     private var cuesButton: IconButton!
+    private var actionsButton: IconButton!
     private var clickThroughButton: IconButton!
     private var captureButton: IconButton!
     private var recordButton: IconButton!
@@ -248,6 +257,12 @@ final class PrompterView: NSView {
         recordingBadge.isHidden = true
         addSubview(recordingBadge)
 
+        // Always on show while actions are armed, toolbar or no toolbar: the script can press keys.
+        actionsBadge.font = NSFont.systemFont(ofSize: 10, weight: .bold)
+        actionsBadge.textColor = actionTint
+        actionsBadge.isHidden = true
+        addSubview(actionsBadge)
+
         buildToolbar()
         addSubview(toolbar)
 
@@ -298,6 +313,7 @@ final class PrompterView: NSView {
         let larger = button("textformat.size.larger", "Larger text", .fontDelta(2))
         let opacity = button("circle.lefthalf.filled", "Background opacity", .cycleOpacity)
         cuesButton = button("text.bubble", "Show / hide cues", .toggleCues)
+        actionsButton = button("bolt.slash", "Arm action cues  (\u{2303}\u{2325}\u{2318}A)", .toggleActions)
         clickThroughButton = button("cursorarrow.rays", "Click-through: let clicks pass to the app underneath  (\u{2303}\u{2325}\u{2318}T)", .toggleClickThrough)
         captureButton = button("eye.slash", "Hidden from screen recordings", .toggleCaptureHidden)
         recordButton = button("record.circle", "Record the screen without this window  (\u{2303}\u{2325}\u{2318}S)", .toggleRecording)
@@ -307,14 +323,15 @@ final class PrompterView: NSView {
         let quit = button("xmark", "Quit Script Reader", .quit)
 
         let stack = NSStackView(views: [stateLabel, heardLabel, micButton, top, previous, next, smaller, larger, opacity,
-                                        cuesButton, clickThroughButton, captureButton, recordButton, open, paste, editButton, quit])
+                                        cuesButton, actionsButton, clickThroughButton, captureButton, recordButton,
+                                        open, paste, editButton, quit])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 1
         stack.setCustomSpacing(8, after: stateLabel)
         stack.setCustomSpacing(8, after: heardLabel)
         stack.setCustomSpacing(10, after: next)
-        stack.setCustomSpacing(10, after: cuesButton)
+        stack.setCustomSpacing(10, after: actionsButton)
         stack.setCustomSpacing(10, after: recordButton)
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 2, right: 8)
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -338,6 +355,8 @@ final class PrompterView: NSView {
         statusDot.frame = NSRect(x: 12, y: 11, width: 8, height: 8)
         recordingBadge.sizeToFit()
         recordingBadge.setFrameOrigin(NSPoint(x: 26, y: 8))
+        actionsBadge.sizeToFit()
+        actionsBadge.setFrameOrigin(NSPoint(x: recordingBadge.isHidden ? 26 : recordingBadge.frame.maxX + 8, y: 8))
         layoutProgress()
         layoutToast()
 
@@ -384,14 +403,22 @@ final class PrompterView: NSView {
 
     // MARK: Content
 
-    func setScript(_ newScript: Script, word: Int) {
+    func setScript(_ newScript: Script, word: Int, cueStates states: [CueVisual] = []) {
         script = newScript
+        cueStates = states
         currentWord = max(0, min(word, newScript.words.count))
         rebuildText()
         updatePadding()
         recolor()
         refreshGeometry(animated: false)
         layoutProgress()
+    }
+
+    /// What has become of each cue (same order as `script.cues`); only the colours change.
+    func setCueStates(_ states: [CueVisual]) {
+        guard states != cueStates else { return }
+        cueStates = states
+        recolor()
     }
 
     func setProgress(word: Int, animated: Bool) {
@@ -475,6 +502,37 @@ final class PrompterView: NSView {
         for range in script.cueRanges {
             let color = cueTint.withAlphaComponent(NSMaxRange(range) <= boundary ? 0.30 : 0.95)
             layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: range)
+        }
+        // Action cues, over the note colour. A cue behind the reader dims like everything else there,
+        // except one that is running, failed or broken: those are the ones worth a look back.
+        for (index, cue) in script.cues.enumerated() where cue.isAction && cue.range.length > 0 && NSMaxRange(cue.range) <= length {
+            let state = index < cueStates.count ? cueStates[index] : (cue.isRunnable ? CueVisual.idle : .broken)
+            let behind = NSMaxRange(cue.range) <= boundary
+            var attributes: [NSAttributedString.Key: Any] = [:]
+            switch state {
+            case .note:
+                continue
+            case .idle:
+                attributes[.foregroundColor] = actionTint.withAlphaComponent(behind ? 0.30 : 0.55)
+            case .pending:
+                attributes[.foregroundColor] = actionTint.withAlphaComponent(behind ? 0.30 : 1)
+            case .skipped:
+                attributes[.foregroundColor] = actionTint.withAlphaComponent(0.30)
+            case .running:
+                attributes[.foregroundColor] = NSColor.white
+                attributes[.backgroundColor] = actionRunningFill
+            case .done:
+                attributes[.foregroundColor] = actionDoneTint.withAlphaComponent(behind ? 0.45 : 0.95)
+            case .failed:
+                attributes[.foregroundColor] = actionFailedTint
+                attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                attributes[.underlineColor] = actionFailedTint
+            case .broken:
+                attributes[.foregroundColor] = actionFailedTint
+                attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                attributes[.strikethroughColor] = actionFailedTint
+            }
+            layoutManager.addTemporaryAttributes(attributes, forCharacterRange: cue.range)
         }
         for range in script.headingRanges {
             let color = accent.withAlphaComponent(NSMaxRange(range) <= boundary ? 0.30 : 0.75)
@@ -566,6 +624,16 @@ final class PrompterView: NSView {
         recordButton.setSymbol(recording ? "stop.circle.fill" : "record.circle", tint: recording ? .systemRed : IconButton.normalTint)
         recordingBadge.isHidden = !recording
         recordingBadge.stringValue = recording ? "REC \(elapsed)" : ""
+        needsLayout = true
+    }
+
+    /// The bolt in the toolbar, and a badge beside the REC badge that stays up for as long as actions are armed.
+    func setActions(armed: Bool, dry: Bool) {
+        actionsButton.toolTip = armed ? "Action cues are armed\(dry ? " (dry run: logged only)" : ""): click to turn them off  (\u{2303}\u{2325}\u{2318}A)"
+                                      : "Arm action cues: cues written [note -> command] run as you read  (\u{2303}\u{2325}\u{2318}A)"
+        actionsButton.setSymbol(armed ? "bolt.fill" : "bolt.slash", tint: armed ? actionTint : IconButton.normalTint)
+        actionsBadge.isHidden = !armed
+        actionsBadge.stringValue = armed ? (dry ? "\u{26A1}\u{FE0E} DRY" : "\u{26A1}\u{FE0E} ARMED") : ""
         needsLayout = true
     }
 

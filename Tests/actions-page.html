@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Test page for Script Reader's action cues. Serve it at http://127.0.0.1:8377/actions-page.html.
+
+  Every interaction is appended to document.title, separated by ";", so a test reads one string:
+      alpha;open2;typed=hello;right;hover;shadow;frame;beta
+  The title starts empty. What appends what:
+      a click on a button or link     its id (alpha, open1, open2, beta, save, ...)
+      the shadow-root button          shadow
+      the button in the frame         frame        (and the shadow-root button inside the frame: deep)
+      the text box                    typed=<value>, once, on change or when another control is clicked
+      Right / Left arrow key          right / left (not while the text box has the focus)
+      the pointer resting on the hover target for a quarter of a second   hover, once
+      a click on the overlay that covers the "Covered" button             veil
+  Tests/actions-demo.md drives the first part of the page; the "Matching fixtures" are for the page-script tests.
+-->
+<title></title>
+<style>
+  body { margin: 24px; font: 16px/1.4 -apple-system, "Helvetica Neue", Arial, sans-serif; color: #1a1a1a; background: #fff; }
+  h1 { margin: 0 0 6px; font-size: 26px; }
+  h2 { margin: 26px 0 8px; font-size: 17px; }
+  .note { margin: 0 0 14px; color: #555; font-size: 14px; }
+  .row { display: flex; align-items: center; gap: 14px; margin: 0 0 14px; flex-wrap: wrap; }
+  button, input[type=button] { font: inherit; padding: 8px 18px; border: 1px solid #888; border-radius: 6px; background: #f4f4f4; cursor: pointer; }
+  button:hover, input[type=button]:hover { background: #e6e6e6; }
+  button.hit, input.hit, a.hit { background: #b31217; border-color: #b31217; color: #fff; }
+  input[type=text], input[type=password] { font: inherit; padding: 8px 10px; border: 1px solid #888; border-radius: 6px; width: 220px; }
+  #hover { padding: 8px 18px; border: 1px dashed #888; border-radius: 6px; }
+  #hover.done { border-style: solid; border-color: #b31217; color: #b31217; }
+  #shadow-host { display: inline-block; }
+  #frame { width: 300px; height: 60px; border: 3px solid #bbb; padding: 5px; }
+  #covered-wrap { position: relative; display: inline-block; }
+  #veil { position: absolute; inset: -4px; background: rgba(179, 18, 23, 0.18); border-radius: 6px; }
+  #narrow { width: 170px; }
+  #scroller { height: 80px; width: 320px; overflow: auto; border: 1px solid #bbb; }
+  .spacer { height: 2200px; border-left: 2px dotted #ccc; margin-left: 8px; }
+</style>
+</head>
+<body>
+
+<h1>Action cues test page</h1>
+<p class="note">Each interaction is added to the tab title. So far: <output id="log">(nothing yet)</output></p>
+
+<div class="row">
+  <button id="alpha">Alpha</button>
+  <button id="open1">Open</button>
+  <button id="open2">Open</button>
+</div>
+
+<div class="row">
+  <input id="name" type="text" placeholder="Your name" autocomplete="off" spellcheck="false">
+  <div id="hover">Hover target</div>
+</div>
+
+<div class="row">
+  <div id="shadow-host"></div>
+  <iframe id="frame" srcdoc='<!doctype html><body style="margin:8px;font:16px -apple-system,Arial,sans-serif">
+    <button id="frame-button" style="font:inherit;padding:8px 18px">Frame button</button>
+    <span id="deep-host"></span>
+    <script>
+      document.getElementById("frame-button").addEventListener("click", function () { parent.record("frame"); });
+      var deep = document.getElementById("deep-host").attachShadow({ mode: "open" });
+      deep.innerHTML = "<button style=\"font:inherit;padding:8px 18px\">Deep button</button>";
+      deep.querySelector("button").addEventListener("click", function () { parent.record("deep"); });
+    </script>
+  </body>'></iframe>
+</div>
+
+<div class="row">
+  <span id="covered-wrap"><button id="covered">Covered</button><div id="veil"></div></span>
+  <span class="note">An overlay sits on top of this button: a click must be refused, not sent.</span>
+</div>
+
+<h2>Matching fixtures</h2>
+
+<div class="row">
+  <button id="save">Save</button>
+  <button id="save-as">Save as</button>
+  <button id="autosave">Autosave</button>
+  <button id="nested"><span><b>Nested</b> label</span></button>
+</div>
+
+<div class="row">
+  <button id="ghost-none" style="display:none">Ghost</button>
+  <button id="ghost-hidden" style="visibility:hidden">Ghost</button>
+  <button id="ghost-disabled" disabled>Ghost</button>
+  <button id="ghost-aria" aria-disabled="true">Ghost</button>
+  <span id="ghost-zero" style="display:inline-block;width:0;height:0;overflow:hidden">Ghost</span>
+  <button id="ghost-live">Ghost</button>
+</div>
+
+<div class="row">
+  <button id="close" aria-label="Close dialog">&times;</button>
+  <button id="refresh" title="Refresh data">&#8635;</button>
+  <span id="volume-label">Volume level</span>
+  <input id="volume" type="range" aria-labelledby="volume-label">
+  <input id="submit" type="button" value="Submit order">
+  <input id="secret" type="password" value="hunter2" autocomplete="off">
+  <select id="plan"><option>Starter plan</option><option selected>Team plan</option></select>
+</div>
+
+<p id="split"><span>3</span> <b>sources</b></p>
+<p id="wide">Wide paragraph words</p>
+<p id="hidden-words" style="display:none">Invisible words</p>
+<p id="narrow">Some lead-in words, then <a id="wrapped" href="#wrapped">a link that wraps over lines</a>.</p>
+
+<div id="scroller">
+  <div style="height:300px"></div>
+  <button id="inner">Inner scrolled</button>
+  <div style="height:300px"></div>
+</div>
+
+<div class="spacer" aria-hidden="true"></div>
+
+<div class="row">
+  <button id="beta">Beta</button>
+</div>
+
+<div style="height:900px" aria-hidden="true"></div>
+
+<script>
+  (function () {
+    var entries = [];
+    var typedDone = false;
+    var nameBox = document.getElementById('name');
+    var logBox = document.getElementById('log');
+
+    function append(what) {
+      entries.push(what);
+      document.title = entries.join(';');
+      logBox.textContent = document.title;
+    }
+    function commitTyped() {
+      if (!typedDone && nameBox.value !== '') {
+        typedDone = true;
+        append('typed=' + nameBox.value);
+      }
+    }
+    // Also called by the frame and by the shadow trees.
+    window.record = function (what) {
+      commitTyped();
+      append(what);
+    };
+
+    nameBox.addEventListener('change', commitTyped);
+
+    document.addEventListener('click', function (event) {
+      var control = event.target.closest('button, input[type=button], a, #veil');
+      if (!control || !control.id) { return; }
+      if (control.tagName === 'A') { event.preventDefault(); }
+      control.classList.add('hit');
+      window.record(control.id);
+    });
+
+    document.addEventListener('keydown', function (event) {
+      if (event.target === nameBox) { return; }
+      if (event.key === 'ArrowRight') { window.record('right'); }
+      if (event.key === 'ArrowLeft') { window.record('left'); }
+    });
+
+    var shadow = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<button style="font:inherit;padding:8px 18px">Shadow button</button>';
+    shadow.querySelector('button').addEventListener('click', function () { window.record('shadow'); });
+
+    // A pointer passing through on its way elsewhere does not count: it has to move in and stay.
+    var hoverBox = document.getElementById('hover');
+    var hoverTimer = null;
+    var hoverDone = false;
+    hoverBox.addEventListener('mousemove', function () {
+      if (hoverDone || hoverTimer) { return; }
+      hoverTimer = setTimeout(function () {
+        hoverDone = true;
+        hoverBox.classList.add('done');
+        window.record('hover');
+      }, 250);
+    });
+    hoverBox.addEventListener('mouseleave', function () {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    });
+  })();
+</script>
+</body>
+</html>

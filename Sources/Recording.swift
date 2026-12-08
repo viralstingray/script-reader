@@ -261,6 +261,8 @@ final class RecordingCoordinator: NSObject {
     private var quitContinuation: (() -> Void)?
     private var observers: [() -> Void] = []
     private var lastOtherApp: NSRunningApplication?
+    private var takeOpen = false                // onTakeStarted has been called and onTakeFinished has not
+    private var takeDisplay: CGDirectDisplayID? // the display the current take was started on; nil for a camera take
 
     // Supplied by the app.
     var toast: ((String, TimeInterval) -> Void)?
@@ -269,6 +271,13 @@ final class RecordingCoordinator: NSObject {
     var setStudioVisible: ((Bool) -> Void)?
     var onDevicesChanged: (() -> Void)?
     var onFinished: ((URL?) -> Void)?
+    /// Whether screen recordings show the pointer (the `recordPointer` setting); asked as each take starts.
+    var recordPointer: (() -> Bool)?
+    /// A take has begun: its file and the moment its clock started. Separate from `onFinished`,
+    /// which the self-test hook owns.
+    var onTakeStarted: ((URL, Date) -> Void)?
+    /// The take is over: called once, the moment a stop is asked for, or when a recording ends by itself.
+    var onTakeFinished: ((URL?) -> Void)?
 
     init(persist: Bool, mode: RecordingMode?, outputOverride: URL?, countdown: Int?, bubbleTestColor: NSColor?) {
         self.persist = persist
@@ -409,7 +418,34 @@ final class RecordingCoordinator: NSObject {
         return NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
     }
 
+    /// The display that `click at X,Y` is measured on: while a take is open, the one that take is
+    /// really recording (fixed when it started, wherever the pointer has gone since); otherwise the
+    /// chosen display, or the main display when the choice is "where the pointer is".
+    var actionScreen: NSScreen? {
+        if takeOpen, let takeDisplay, let recorded = NSScreen.screens.first(where: { Self.displayNumber($0) == takeDisplay }) {
+            return recorded
+        }
+        if let displayID, let chosen = NSScreen.screens.first(where: { Self.displayNumber($0) == displayID }) { return chosen }
+        return NSScreen.screens.first       // the first screen is the main display, the one with the menu bar
+    }
+
+    /// Gives the keyboard back to the app that was in front before this one (a scripted key press
+    /// must not land on Script Reader). Returns at once; the switch takes a moment.
+    func activateLastOtherApp() {
+        if let app = lastOtherApp, !app.isTerminated {
+            app.activate(options: [])
+        } else {
+            NSApp.deactivate()
+        }
+    }
+
     private var outputDirectory: URL { outputOverride?.deletingLastPathComponent() ?? folder }
+
+    /// Where the camera bubble is on screen (Cocoa coordinates), or nil while it is not shown.
+    var bubbleFrame: NSRect? {
+        guard let bubble, bubble.isVisible else { return nil }
+        return bubble.frame
+    }
 
     // MARK: Numbers for the UI
 
@@ -688,6 +724,7 @@ final class RecordingCoordinator: NSObject {
         currentURL = url
         Log.write("recording starting mode=\(mode.rawValue) -> \(url.lastPathComponent)")
 
+        takeDisplay = nil
         if mode == .camera {
             camera.startRecording(to: url) { [weak self] error in self?.didStart(error) }
             return
@@ -708,9 +745,11 @@ final class RecordingCoordinator: NSObject {
         // The window list only reliably includes shareable windows, so the script panel is
         // shareable for the moment it takes to build the exclusion filter, then hidden again.
         setPanelShareable?(true)
-        screen.start(displayID: Self.displayNumber(targetScreen), excludedProcess: ProcessInfo.processInfo.processIdentifier,
+        takeDisplay = Self.displayNumber(targetScreen)      // worked out once: the pointer may be elsewhere a moment later
+        screen.start(displayID: takeDisplay, excludedProcess: ProcessInfo.processInfo.processIdentifier,
                      includedWindows: included, microphone: microphone, microphoneID: microphoneID,
-                     framesPerSecond: framesPerSecond, outputURL: url) { [weak self] error in
+                     framesPerSecond: framesPerSecond, showsCursor: recordPointer?() ?? true,
+                     outputURL: url) { [weak self] error in
             self?.setPanelShareable?(false)
             self?.didStart(error)
         }
@@ -744,7 +783,12 @@ final class RecordingCoordinator: NSObject {
             return
         }
         phase = .recording
-        startedAt = Date()
+        let began = Date()
+        startedAt = began
+        if let url = currentURL {
+            takeOpen = true
+            onTakeStarted?(url, began)
+        }
         if let reason = stopWhenStarted {
             stopWhenStarted = nil
             DispatchQueue.main.async { [weak self] in self?.stop(reason: reason.isEmpty ? nil : reason) }
@@ -803,6 +847,7 @@ final class RecordingCoordinator: NSObject {
         phase = .finishing
         stopReason = reason
         Log.write("recording stopping \(reason ?? "")")
+        announceTakeEnd()
         notify()
         if mode == .camera { camera.stopRecording() } else { screen.stop() }
     }
@@ -817,6 +862,7 @@ final class RecordingCoordinator: NSObject {
         if let startedAt { elapsed = Date().timeIntervalSince(startedAt) }
         let silent = !microphoneAlive
         let why = stopReason ?? message
+        announceTakeEnd()       // a recording that ended by itself never went through stop()
         phase = .idle
         startedAt = nil
         currentURL = nil
@@ -844,6 +890,12 @@ final class RecordingCoordinator: NSObject {
             quitContinuation = nil
             quit()
         }
+    }
+
+    private func announceTakeEnd() {
+        guard takeOpen else { return }
+        takeOpen = false
+        onTakeFinished?(currentURL)
     }
 
     private func restoreStudio() {

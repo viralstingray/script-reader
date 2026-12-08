@@ -6,6 +6,8 @@ A teleprompter and recorder for making demo and talking-head videos on macOS, in
   and scrolls by itself. It is left out of screen recordings.
 - **Recorder**: records your camera, your screen, or your screen with your camera in a corner,
   for as long as you like. Nothing leaves this Mac.
+- **Action cues**: a cue in the script can press a key or click a button in the browser when your
+  voice reaches it, so a demo is recorded hands-off. Off until you arm them.
 
 ```
 open "/Applications/Script Reader.app"   # or Spotlight / Launchpad
@@ -72,18 +74,143 @@ Click any word to jump there. Drag the panel anywhere; resize from the edges.
 | ⌃⌥⌘ R | back to the top |
 | ⌃⌥⌘ H | hide / show the panel |
 | ⌃⌥⌘ T | click-through (clicks pass to the app underneath) |
+| ⌃⌥⌘ A | arm / disarm action cues (also the emergency stop) |
+| ⌃⌥⌘ → | run the next action cue by hand |
 
-Hover the panel for its toolbar: text size, opacity, cues on/off, open, paste, edit, quit.
+Hover the panel for its toolbar: text size, opacity, cues on/off, actions on/off, open, paste,
+edit, quit.
 Clicking the Dock icon brings back the Studio and the panel.
 
 ### Script formats
 
 - **Plain text / Markdown.** `# Headings` and `[anything in square brackets]` are shown but never
-  tracked, so use brackets for stage directions: `[click Run]`.
+  tracked, so use brackets for stage directions: `[click Run]`. A bracket cue with `->` in it
+  carries commands: see Action cues.
 - **Narration tables** from the `video-script` skill (`| Beat | Narration | On screen |`): the
   narration column is read, beats become headings, on-screen notes become cues.
 - **demo-studio `script.json`**: each segment's `text` is read, its `action` becomes a cue.
 - Word / RTF documents.
+
+## Action cues
+
+A cue can carry commands: press a key, switch browser tab, move the pointer to a button and click
+it, type. They run when your voice reaches the cue, so a demo can be recorded by reading and
+nothing else.
+
+A cue becomes an action cue when it contains `->` (`→` and `=>` work too). What is before the
+arrow is the note you see; what is after it is one or more commands separated by `;`.
+
+```
+[Click 1: who uses it -> key right]
+[Open the agent -> tab "Databricks"; click "Finance"]
+[-> next]
+```
+
+A cue with no arrow is a plain note, exactly as before: `[click Run]` never clicks anything.
+
+| Command | Example | What it does |
+|---|---|---|
+| `key <combo> [xN]` | `key right` · `key cmd+shift+f` · `key right x3` | presses a key in the frontmost app |
+| `next` / `prev` | `next` | short for `key right` / `key left` |
+| `type "<text>"` | `type "Why did Q3 revenue drop?"` | types it, at a human pace |
+| `click <target>` | `click "3 sources"` | the pointer travels to the target and clicks |
+| `double-click <target>` | `double-click "Report"` | the same, two clicks |
+| `hover <target>` | `hover "Show generated code"` | the pointer travels there, no click |
+| `scroll down\|up <points>` | `scroll down 400` | scrolls under the pointer |
+| `scroll to <target>` | `scroll to "Permissions"` | scrolls until the target is centred |
+| `open <url>` | `open https://example.com` | opens the page in the default browser |
+| `goto <url>` | `goto https://example.com/x` | the front browser tab loads the page |
+| `tab "<text>"` | `tab "Genie explainer"` | switches to the first tab whose title or URL contains the text |
+| `app "<name>"` | `app "Google Chrome"` | brings an app to the front |
+| `wait <seconds>` | `wait 0.8` | pauses inside a command list |
+| `wait for "<text>" [seconds]` | `wait for "3 sources" 30` | waits until the text is visible in the front tab (20 s unless told otherwise) |
+
+Key names: the arrows, `space`, `return`, `tab`, `escape`, `delete`, `pageup`, `pagedown`, `home`,
+`end`, `f1` to `f12`, letters, digits and punctuation, with `cmd`, `shift`, `opt` / `alt`, `ctrl`.
+
+Targets:
+
+- `"text"`: a visible element in the front browser tab whose text, `aria-label`, `title`,
+  `placeholder` or value matches. Add `#2` for the second match: `click "Open" #2`.
+- `css "<selector>"`: a CSS selector in the front browser tab.
+- `at X,Y`: points from the top-left corner of the display being recorded. Works in any app.
+
+The browser commands (text and CSS targets, `goto`, `tab`, `wait for`) talk to Google Chrome,
+Edge, Brave or Arc: the frontmost one, otherwise Chrome.
+
+Things to know when writing them:
+
+- Straight and curly quotes both work. A `;` inside quotes does not split commands. A URL that
+  contains `;` or a space must be quoted. `open` and `goto` take only `http` and `https`.
+- **Square brackets cannot appear inside a bracket cue**, so a selector such as
+  `css "[data-test=run]"` has to go in the JSON `"do"` (below).
+- There is no command that runs shell code or AppleScript, on purpose: a script file is a macro
+  that anyone could hand you.
+- If one command in a cue does not parse, the whole cue is switched off, shown struck through in
+  red with the reason, and counted when the script loads ("39 cues, 31 with actions, 2 broken").
+
+In the other formats the commands have a place of their own, and the old fields stay plain notes:
+
+- **demo-studio `script.json`**: an optional `"do"` on a segment, either one string in the syntax
+  above or an array of such strings. `"action"` is always a plain note, arrow or no arrow.
+- **Narration tables**: an optional column headed exactly `do`, or with `automation` in its name.
+  The on-screen column is always a plain note.
+
+### Arming
+
+Actions are **off every time the app starts**, and loading a script never turns them on. Opening,
+pasting or editing a script while they are on turns them off.
+
+- Turn them on and off with the bolt button on the panel's toolbar, **Arm Actions** in the Studio,
+  or **⌃⌥⌘A** from any app. While they are on, the panel shows `⚡︎ ARMED` in its top-left corner.
+- **⌃⌥⌘A is also the emergency stop**: everything queued is dropped and a pointer on its way
+  stops where it is.
+- **⌃⌥⌘→** runs the next cue that has not run, without moving the script: for when tracking lags,
+  and for rehearsing without reading.
+- They turn off by themselves when a recording stops.
+
+When a script has action cues the Studio lists what they need: Accessibility, browser automation,
+JavaScript from Apple Events (see Permissions), and whether every cue parsed. **Check Again**
+re-reads the list.
+
+In the panel a plain note stays cyan and an action cue is violet: dim while actions are off,
+bright while it is waiting, white on violet while it runs, green once done, red and underlined if
+it failed, red and struck through if it is broken, faint if it was skipped.
+
+### What fires when
+
+- A cue fires as you reach the first spoken word after it, one word early by default
+  (`actionLeadWords`), because the recogniser runs a little behind your voice. A cue before the
+  first word fires when voice tracking starts at the top.
+- Only your voice fires cues, and each fires once. Re-taking a line does not fire it again.
+- Moving by hand (clicking a word, ⌃⌥⌘↑ / ↓, ⌃⌥⌘R) fires nothing: cues behind the new position
+  are skipped and the ones ahead wait again, so going back to the top makes all of them wait again.
+- If tracking jumps more than 12 words at once, the cues it crossed are held for 0.7 s and run
+  only if the highlight is still past them. Turning actions on never runs the cues already behind you.
+- Hiding cues (the speech-bubble button) does not stop them firing.
+- Commands run one at a time, in order; a cue reached while an earlier one is still running waits
+  its turn.
+- Nothing fires while tracking is paused, the editor is open, or actions are off.
+
+If a command fails (target not found, covered by something, timed out) the panel says so
+(`Cue 7: …`), the cue is marked failed and the rest of that cue is skipped. Later cues still run
+and the recording carries on.
+
+### In recordings
+
+The pointer is part of screen recordings (`recordPointer`, below, leaves it out). While a take is
+being recorded, every command that runs is written to `<take name>.events.json` beside it: seconds
+since the recording started, cue number, command, result and how long it took. No file is written
+for a take in which nothing ran.
+
+### Trying a script without touching anything
+
+```
+build/Script\ Reader.app/Contents/MacOS/ScriptReader --lint --script demo.md
+```
+
+prints every cue, the word it fires before, and what its commands parsed to (or why they did not),
+and exits with status 1 if any cue is broken.
 
 ## Staying out of recordings
 
@@ -105,9 +232,23 @@ Asked for the first time each is needed: Microphone and Speech Recognition (voic
 narration), Camera (Camera and Screen + Camera modes), Screen Recording (the screen modes; macOS
 makes you quit and reopen the app after granting it, and asks again periodically).
 
+Action cues need more, and only once you arm them:
+
+- **Accessibility** (System Settings › Privacy & Security › Accessibility), to press keys and move
+  the pointer. Without it macOS drops those events without a word, so Script Reader refuses to arm
+  and says why.
+- **Automation** for your browser (System Settings › Privacy & Security › Automation), to ask the
+  page where a button is, switch tabs and open pages. macOS asks when actions are armed with a
+  script that uses the browser commands.
+- In the browser, **View › Developer › Allow JavaScript from Apple Events** (Chrome's name for it)
+  has to be on. If it is off, the Studio's readiness list and the failure message say so.
+
 The app is ad-hoc signed, and macOS ties those grants to the signature, so **a rebuild can make it
 ask again**. If it stops hearing or seeing you after a rebuild:
-`tccutil reset All local.scriptreader`, then relaunch. Signing with a real identity avoids this:
+`tccutil reset All local.scriptreader`, then relaunch. For action cues after a rebuild, when
+arming is refused or nothing happens although the switches look on:
+`tccutil reset Accessibility local.scriptreader` and `tccutil reset AppleEvents local.scriptreader`,
+then relaunch and arm again. Signing with a real identity avoids this:
 `CODESIGN_IDENTITY="Apple Development: ..." ./build.sh`.
 
 ## Settings without UI
@@ -118,7 +259,15 @@ defaults write local.scriptreader recordingFPS -int 60      # screen recordings,
 defaults write local.scriptreader cameraCodec h264          # camera recordings, default HEVC
 defaults write local.scriptreader mirrorCamera -bool false  # camera bubble / preview, default mirrored
 defaults write local.scriptreader locale en-GB              # recognition language
+defaults write local.scriptreader actionLeadWords -int 1    # words early an action cue fires, 0-5, default 1
+defaults write local.scriptreader pointerSpeed -float 1.0   # multiplies pointer travel time (0.5 is twice as fast)
+defaults write local.scriptreader pointerStyle glide        # glide (default) or instant: jump and click
+defaults write local.scriptreader recordPointer -bool true  # false leaves the pointer out of screen recordings
+defaults write local.scriptreader actionFindTimeout -float 3  # seconds click / hover / scroll to wait for their target
+defaults write local.scriptreader verifyPointer -bool true  # check with the page where the pointer is before a click
 ```
+
+The action settings are read when actions are armed (`recordPointer` when a recording starts).
 
 The microphone picker in the Studio applies to recordings; voice tracking listens on the system's
 default input.
@@ -130,6 +279,10 @@ default input.
 | `ScriptModel.swift`, `Tracker.swift` | script parsing and the voice-to-position alignment (unit-tested by `./build.sh test`) |
 | `SpeechEngine.swift` | on-device recognition, restarted as needed for long sessions |
 | `PrompterView.swift`, `PrompterController.swift` | the floating panel |
+| `Actions.swift` | action cues: the command parser, the rules for what fires when, pointer and browser geometry (no AppKit) |
+| `ActionRunner.swift` | carries out one command: keys, typing, pointer travel, clicks, scrolling |
+| `BrowserBridge.swift` | finds elements, switches tabs and navigates in a Chromium-family browser through Apple events |
+| `ActionCenter.swift` | arming, the command queue, the readiness list, the log and `events.json` |
 | `CameraRecorder.swift` | camera session, camera-only recordings |
 | `ScreenRecorder.swift` | screen recordings with this app excluded |
 | `Recording.swift` | the recording state machine, camera bubble, countdown, disk and sleep guards |
@@ -154,5 +307,26 @@ Run the binary directly (`build/Script Reader.app/Contents/MacOS/ScriptReader`):
   of looking at it.
 - `--snapshot <png>`, `--studio-snapshot <png>`, `--capture-visible`, `--toolbar`, `--cursor <n>`,
   `--frame x,y,w,h`, `--countdown <n>`, `--no-studio`, `--exit-after <s>`.
+- `--lint --script <file>` prints every cue and what it parsed to, without starting the app.
+  Exit status 1 if a cue is broken or the file cannot be read.
+- `--actions dry|live` starts with actions armed. `dry` logs `FIRE cue N: <command>` and runs
+  nothing; it needs no permission.
+- `--fire-all [seconds]` fires every action cue in order, each finished before the next, that many
+  seconds apart (default 1), logs `FIRE-ALL DONE ok=<n> failed=<m>` and quits, with exit status 1
+  if anything failed. It is a dry run unless `--actions live` is given. With
+  `--expect-title <text>` a live run then reads the front browser tab's title and logs
+  `TITLE <title>` and `PASS`, or `FAIL expected <text>`.
+- `--audio-file` with `--actions dry` logs each fire as the transcript reaches it;
+  `--audio-realtime` feeds the file at the speed it was spoken, so the times in the log can be
+  compared with the audio.
+- `Tests/actions-live-test.sh [runs]` is the live check: it serves `Tests/actions-page.html`,
+  runs `Tests/actions-demo.md` against it for real and compares the page title. It takes over
+  the pointer and keyboard for about 25 seconds a run.
+- `--lead <n>`, `--pointer glide|instant`, `--pointer-speed <x>`, `--no-record-pointer` stand in
+  for the action settings, which a self-test run does not read.
+
+The action log lines are `ARMED mode=live|dry`, `DISARMED <reason>`, `FIRE cue N: <command>`,
+`DONE cue N: <command> (0.84s)`, `FAILED cue N: <command>: <message>`, `CANCELLED cue N: <command>`,
+`HOLD cues [..]` and `RELEASE fired [..] rearmed [..]`; N counts every cue in the script from 1.
 
 With any of these flags nothing is read from or written to the app's saved settings.
