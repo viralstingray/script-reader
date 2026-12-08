@@ -13,9 +13,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0</string>
+    <string>2.1</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>CFBundleIconFile</key>
@@ -36,6 +36,8 @@
     <string>Script Reader records video from your camera when you choose Camera or Screen + Camera. Recordings stay on this Mac.</string>
     <key>NSCameraUseContinuityCameraDeviceType</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Script Reader asks your browser where a button is, switches tabs and opens pages when a cue in your script tells it to. Nothing happens unless you arm actions.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Script Reader uses speech recognition to work out which word of the script you are reading.</string>
     <key>CFBundleDocumentTypes</key>

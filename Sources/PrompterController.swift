@@ -22,10 +22,21 @@ struct LaunchOptions {
     var noStudio = false
     var bubbleTest = false          // camera bubble is a flat colour and the camera is never opened
     var marker = false              // script panel is a flat green, so captures can be checked by colour
+    var lint = false                // print what every cue would do and exit, before the app starts
+    var actionsMode: String?        // dry | live: action cues are armed at launch
+    var fireAll: Double?            // fire every action cue in order, this many seconds apart, then quit
+    var expectTitle: String?        // after --fire-all: the front browser tab's title must contain this
+    var audioRealtime = false       // --audio-file is fed to the recogniser at the speed it was spoken
+    var lead: Int?                  // words of lead for action cues (instead of the default 1)
+    var pointerStyle: String?       // glide | instant
+    var pointerSpeed: Double?
+    var noRecordPointer = false     // screen recordings leave the pointer out
 
     var isDebug: Bool {
         snapshotPath != nil || audioFile != nil || exitAfter != nil || scriptPath != nil || mode != nil
             || recordSeconds != nil || outputPath != nil || studioSnapshotPath != nil || noStudio || bubbleTest || marker
+            || lint || actionsMode != nil || fireAll != nil || expectTitle != nil || audioRealtime
+            || lead != nil || pointerStyle != nil || pointerSpeed != nil || noRecordPointer
     }
 
     static func parse(_ arguments: [String]) -> LaunchOptions {
@@ -56,6 +67,22 @@ struct LaunchOptions {
             case "--no-studio": options.noStudio = true
             case "--bubble-test": options.bubbleTest = true
             case "--marker": options.marker = true
+            case "--lint": options.lint = true
+            case "--actions": options.actionsMode = value()
+            case "--fire-all":
+                // the gap is optional: "--fire-all" alone means one second
+                if i + 1 < arguments.count, let gap = Double(arguments[i + 1]) {
+                    options.fireAll = gap
+                    i += 1
+                } else {
+                    options.fireAll = 1
+                }
+            case "--expect-title": options.expectTitle = value()
+            case "--audio-realtime": options.audioRealtime = true
+            case "--lead": options.lead = value().flatMap { Int($0) }
+            case "--pointer": options.pointerStyle = value()
+            case "--pointer-speed": options.pointerSpeed = value().flatMap { Double($0) }
+            case "--no-record-pointer": options.noRecordPointer = true
             default: break
             }
             i += 1
@@ -66,9 +93,12 @@ struct LaunchOptions {
 
 enum Log {
     static var path: String?
+    private static let lock = NSLock()      // action commands log from their own queue
 
     static func write(_ line: String) {
         guard let path, let data = String(format: "%9.3f  ", ProcessInfo.processInfo.systemUptime).appending(line + "\n").data(using: .utf8) else { return }
+        lock.lock()
+        defer { lock.unlock() }
         if let handle = FileHandle(forWritingAtPath: path) {
             handle.seekToEndOfFile()
             handle.write(data)
@@ -143,6 +173,8 @@ final class PrompterController: NSObject {
     private var showCues: Bool
     private var captureHidden: Bool
     private var clickThrough = false
+    private var actionPassThrough = false       // a pointer command is on its way to something under the panel
+    private var armedPassThrough = false        // actions are armed for real: the mouse goes through all that time
     private var lastHeard = ""
     private var paceSamples: [(time: TimeInterval, cursor: Int)] = []
     private var scriptName = "Welcome"
@@ -151,6 +183,18 @@ final class PrompterController: NSObject {
     var onToggleRecording: (() -> Void)?
     var onScriptChanged: (() -> Void)?
     var onVisibilityChanged: (() -> Void)?
+
+    /// Action cues: handed over by the app once it has built the runner. Told about every cursor
+    /// move from here; nothing in this file runs a command.
+    var actions: ActionCenter? {
+        didSet {
+            guard let actions else { return }
+            actions.isBlocked = { [weak self] in self?.view.isEditing ?? false }
+            actions.observe { [weak self] in self?.actionsChanged() }
+            actions.setScript(cues: script.cues, cursor: tracker.cursor, textChanged: true)
+            actionsChanged()
+        }
+    }
 
     private static let opacityLevels: [CGFloat] = [0.65, 0.78, 0.90, 1.0]
 
@@ -203,6 +247,7 @@ final class PrompterController: NSObject {
         view.setCaptureHidden(captureHidden)
         view.setClickThrough(false)
         view.setRecording(false)
+        view.setActions(armed: false, dry: false)
         if options.showToolbar { view.pinToolbar(true) }
         if options.marker {
             let marker = NSView(frame: view.bounds)
@@ -225,6 +270,9 @@ final class PrompterController: NSObject {
 
     func show() {
         panel.orderFrontRegardless()
+        if let actions, actions.hasActionCues, !actions.armed {
+            view.showToast("\(scriptName) \u{00B7} \(actions.summary)", seconds: 5)
+        }
         runDebugHooks()
     }
 
@@ -255,6 +303,44 @@ final class PrompterController: NSObject {
         if shareable { panel.sharingType = .readOnly } else { applyCaptureVisibility() }
     }
 
+    /// While a pointer command runs the panel must not swallow the click meant for what is under it.
+    /// This is the runner's own claim, command by command; turning it off does not end the armed one below.
+    func setActionPassThrough(_ on: Bool) {
+        actionPassThrough = on
+        applyMousePassThrough()
+    }
+
+    /// For as long as actions are armed in live mode the panel ignores the mouse, so no command has
+    /// to win a race with it. The hotkey, the Studio and the menu still turn actions off.
+    func setArmedPassThrough(_ on: Bool) {
+        armedPassThrough = on
+        applyMousePassThrough()
+        Log.write("armedPassThrough=\(on)")
+    }
+
+    private func applyMousePassThrough() {
+        panel.ignoresMouseEvents = clickThrough || actionPassThrough || armedPassThrough
+    }
+
+    /// Gives the keyboard back if the panel has it (it takes it for the script editor, and as a
+    /// non-activating panel it can hold it while another app is the active one).
+    func releaseKeyboard() {
+        if !view.isEditing { panel.makeFirstResponder(nil) }
+        guard panel.isKeyWindow else { return }
+        // A panel that is key stays key until it leaves the screen or another window is clicked:
+        // taking it off and putting it straight back hands the keyboard to the active app's window.
+        let visible = panel.isVisible
+        panel.orderOut(nil)
+        if visible { panel.orderFrontRegardless() }
+        Log.write("panel gave up the keyboard (key now: \(panel.isKeyWindow))")
+    }
+
+    private func actionsChanged() {
+        guard let actions else { return }
+        view.setActions(armed: actions.armed, dry: actions.mode == .dry)
+        view.setCueStates(actions.cueVisuals)
+    }
+
     func registerHotKeys() {
         let bindings: [(String, Int, () -> Void)] = [
             ("L", kVK_ANSI_L, { [weak self] in self?.toggleListening() }),
@@ -264,6 +350,8 @@ final class PrompterController: NSObject {
             ("H", kVK_ANSI_H, { [weak self] in self?.toggleVisible() }),
             ("T", kVK_ANSI_T, { [weak self] in self?.toggleClickThrough() }),
             ("S", kVK_ANSI_S, { [weak self] in self?.onToggleRecording?() }),
+            ("A", kVK_ANSI_A, { [weak self] in self?.actions?.toggle() }),
+            ("\u{2192}", kVK_RightArrow, { [weak self] in self?.actions?.fireNext() }),
         ]
         var taken: [String] = []
         for (name, keyCode, handler) in bindings where !HotKeyCenter.shared.register(keyCode: keyCode, handler: handler) {
@@ -302,6 +390,7 @@ final class PrompterController: NSObject {
         case .toggleClickThrough: toggleClickThrough()
         case .toggleCaptureHidden: toggleCaptureHidden()
         case .toggleRecording: onToggleRecording?()
+        case .toggleActions: actions?.toggle()
         case .openFile: chooseFile()
         case .pasteScript: pasteScript()
         case .toggleEditor: toggleEditor()
@@ -321,6 +410,8 @@ final class PrompterController: NSObject {
             return
         }
         if view.isEditing { toggleEditor() }
+        // Starting again from the end is a restart by hand: every cue waits again. Nothing fires here;
+        // a cue before the first word fires once, when tracking really starts at the top (trackingStarted).
         if tracker.cursor >= tracker.tokens.count { setCursor(0) }
         if hints == nil { hints = vocabularyHints() }
         speech.contextualStrings = hints ?? []
@@ -363,12 +454,12 @@ final class PrompterController: NSObject {
         showCues.toggle()
         defaults.set(showCues, forKey: Key.showCues)
         view.setCuesShown(showCues)
-        rebuildScript(keepPosition: true)
+        rebuildScript(keepPosition: true, textChanged: false)
     }
 
     private func toggleClickThrough() {
         clickThrough.toggle()
-        panel.ignoresMouseEvents = clickThrough
+        applyMousePassThrough()
         view.setClickThrough(clickThrough)
         Log.write("clickThrough=\(clickThrough)")
         view.showToast(clickThrough ? "Click-through on \u{2014} \u{2303}\u{2325}\u{2318}T to turn it off" : "Click-through off")
@@ -404,6 +495,7 @@ final class PrompterController: NSObject {
         paceSamples.removeAll()
         lastHeard = ""
         view.setHeard("")
+        actions?.manualMoved(to: tracker.cursor)      // manual moves never fire a cue
         applyCursor(animated: true)
         refreshStatus()
         Log.write("cursor set to \(tracker.cursor)/\(tracker.tokens.count) (word \(script.wordIndex(forCursor: tracker.cursor)))")
@@ -417,9 +509,10 @@ final class PrompterController: NSObject {
         let before = tracker.cursor
         let tail = TextNormalizer.tokens(String(text.suffix(220)))
         if tracker.update(hypothesisTail: tail) {
+            Log.write("cursor \(before) -> \(tracker.cursor)/\(tracker.tokens.count)   heard: \u{2026}\(text.suffix(60))")
+            actions?.voiceMoved(from: before, to: tracker.cursor)      // before any drawing: a cue should start within milliseconds
             notePace()
             applyCursor(animated: true)
-            Log.write("cursor \(before) -> \(tracker.cursor)/\(tracker.tokens.count)   heard: \u{2026}\(text.suffix(60))")
         }
         lastHeard = String(text.suffix(70))
         view.setHeard(lastHeard)
@@ -435,6 +528,9 @@ final class PrompterController: NSObject {
         }
         if speech.state == .listening {
             Log.write("listening (\(speech.localeIdentifier), \(speech.usesOnDeviceRecognition ? "on-device" : "server"))")
+            actions?.trackingStarted(cursor: tracker.cursor)
+        } else if speech.state != .starting {
+            actions?.trackingStopped()
         }
         refreshStatus()
     }
@@ -498,7 +594,7 @@ final class PrompterController: NSObject {
         } else {
             rawScript = Self.welcomeScript
         }
-        rebuildScript(keepPosition: false)
+        rebuildScript(keepPosition: false, textChanged: true)
     }
 
     private func loadScript(_ text: String, announce: String?) {
@@ -511,25 +607,33 @@ final class PrompterController: NSObject {
         scriptName = announce ?? scriptName
         if scriptName == "Pasted" || scriptName == "Script loaded" { scriptName = "Pasted script" }
         if scriptName == "Script updated" { scriptName = "Edited script" }
-        rebuildScript(keepPosition: false)
+        let disarmed = rebuildScript(keepPosition: false, textChanged: true)
         if !options.isDebug {
             defaults.set(scriptName, forKey: Key.scriptName)
             try? FileManager.default.createDirectory(at: savedScriptURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? text.write(to: savedScriptURL, atomically: true, encoding: .utf8)
         }
         if let announce {
-            view.showToast("\(announce) \u{00B7} \(script.words.count) words")
+            var text = "\(announce) \u{00B7} \(script.words.count) words"
+            let hasActions = script.cues.contains { $0.isAction }
+            if hasActions { text += " \u{00B7} \(CueReport.summary(script.cues))" }
+            if disarmed { text += " \u{00B7} actions are off" }
+            view.showToast(text, seconds: hasActions || disarmed ? 5 : 2.4)
         }
     }
 
-    private func rebuildScript(keepPosition: Bool) {
+    /// Returns true when action cues were armed and the new text switched them off.
+    @discardableResult
+    private func rebuildScript(keepPosition: Bool, textChanged: Bool) -> Bool {
         let previous = tracker.cursor
         script = ScriptParser.parse(rawScript, showCues: showCues)
         tracker = Tracker(tokens: script.tokenStrings)
         if keepPosition { tracker.jump(to: previous) }      // cues are never tokens, so positions survive
         hints = nil
         paceSamples.removeAll()
-        view.setScript(script, word: script.wordIndex(forCursor: tracker.cursor))
+        // Cues come from Script.cues whether or not they are on show, so hiding them never stops them firing.
+        let disarmed = actions?.setScript(cues: script.cues, cursor: tracker.cursor, textChanged: textChanged) ?? false
+        view.setScript(script, word: script.wordIndex(forCursor: tracker.cursor), cueStates: actions?.cueVisuals ?? [])
         if speech.isActive {
             hints = vocabularyHints()
             speech.contextualStrings = hints ?? []
@@ -537,6 +641,7 @@ final class PrompterController: NSObject {
         }
         refreshStatus()
         onScriptChanged?()
+        return disarmed
     }
 
     func openFile(_ url: URL) {
@@ -547,7 +652,8 @@ final class PrompterController: NSObject {
         loadScript(text, announce: url.lastPathComponent)
     }
 
-    private static func readText(_ url: URL) -> String? {
+    /// Also used by `--lint`, before the app exists.
+    static func readText(_ url: URL) -> String? {
         let richTypes: Set<String> = ["rtf", "rtfd", "doc", "docx", "odt", "html", "htm"]
         if richTypes.contains(url.pathExtension.lowercased()) {
             return (try? NSAttributedString(url: url, options: [:], documentAttributes: nil))?.string
@@ -575,18 +681,26 @@ final class PrompterController: NSObject {
             view.showToast("The clipboard has no text")
             return
         }
-        if view.isEditing { _ = view.endEditing() }
+        if view.isEditing { _ = closeEditor() }
         loadScript(text, announce: "Pasted")
     }
 
     private func toggleEditor() {
         if view.isEditing {
-            let text = view.endEditing()
+            let text = closeEditor()
             if text != rawScript { loadScript(text, announce: "Script updated") }
         } else {
             if speech.isActive { speech.stop() }
             view.beginEditing(rawScript)
         }
+    }
+
+    /// The editor took the keyboard; closing it gives the keyboard back, so that a key press from a
+    /// cue goes to the app being demoed and not to this panel.
+    private func closeEditor() -> String {
+        let text = view.endEditing()
+        releaseKeyboard()
+        return text
     }
 
     /// Names and jargon from the script, handed to the recogniser so it expects them.
@@ -649,7 +763,8 @@ final class PrompterController: NSObject {
             hints = vocabularyHints()
             speech.contextualStrings = hints ?? []
             Log.write("transcribing \(audio); \(tracker.tokens.count) tokens; hints: \(hints ?? [])")
-            speech.transcribeFile(URL(fileURLWithPath: audio)) { [weak self] error in
+            actions?.trackingStarted(cursor: tracker.cursor)
+            speech.transcribeFile(URL(fileURLWithPath: audio), realtime: options.audioRealtime) { [weak self] error in
                 guard let self else { return }
                 Log.write("DONE cursor=\(self.tracker.cursor)/\(self.tracker.tokens.count) error=\(error ?? "none")")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }

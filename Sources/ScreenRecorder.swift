@@ -41,9 +41,10 @@ final class ScreenRecorder: NSObject, SCStreamDelegate, SCStreamOutput, SCRecord
     ///   - excludedProcess: the app whose windows must never appear in the recording.
     ///   - includedWindows: windows of that app which should appear after all (the camera bubble).
     ///   - microphoneID: capture device to use; nil means the system default input.
+    ///   - showsCursor: whether the pointer appears in the recording (the `recordPointer` setting).
     ///   - completion: nil on success, otherwise why recording could not start.
     func start(displayID: CGDirectDisplayID?, excludedProcess: pid_t, includedWindows: [CGWindowID] = [],
-               microphone: Bool, microphoneID: String? = nil, framesPerSecond: Int,
+               microphone: Bool, microphoneID: String? = nil, framesPerSecond: Int, showsCursor: Bool,
                outputURL: URL, completion: @escaping (String?) -> Void) {
         guard !isBusy else {
             completion("the previous recording is still being saved")
@@ -79,7 +80,7 @@ final class ScreenRecorder: NSObject, SCStreamDelegate, SCStreamOutput, SCRecord
                 }
                 do {
                     try self.begin(display: display, excluding: excluded, keeping: kept, microphone: microphone,
-                                   microphoneID: microphoneID, framesPerSecond: framesPerSecond,
+                                   microphoneID: microphoneID, framesPerSecond: framesPerSecond, showsCursor: showsCursor,
                                    url: outputURL, completion: completion)
                 } catch {
                     fail(error.localizedDescription)
@@ -89,7 +90,7 @@ final class ScreenRecorder: NSObject, SCStreamDelegate, SCStreamOutput, SCRecord
     }
 
     private func begin(display: SCDisplay, excluding: [SCRunningApplication], keeping: [SCWindow], microphone: Bool,
-                       microphoneID: String?, framesPerSecond: Int, url: URL,
+                       microphoneID: String?, framesPerSecond: Int, showsCursor: Bool, url: URL,
                        completion: @escaping (String?) -> Void) throws {
         let filter = SCContentFilter(display: display, excludingApplications: excluding, exceptingWindows: keeping)
 
@@ -98,7 +99,8 @@ final class ScreenRecorder: NSObject, SCStreamDelegate, SCStreamOutput, SCRecord
         configuration.width = Int(filter.contentRect.width * scale) & ~1
         configuration.height = Int(filter.contentRect.height * scale) & ~1
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, framesPerSecond)))
-        configuration.showsCursor = true
+        configuration.showsCursor = showsCursor
+        Log.write("screen capture showsCursor=\(showsCursor)")
         configuration.queueDepth = 6
         configuration.capturesAudio = false
         configuration.captureMicrophone = microphone

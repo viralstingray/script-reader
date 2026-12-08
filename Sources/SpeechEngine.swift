@@ -254,7 +254,7 @@ final class SpeechEngine {
     // MARK: Test hook
 
     /// Runs a recorded audio file through the same recogniser (used by --audio-file for end-to-end checks).
-    func transcribeFile(_ url: URL, done: @escaping (String?) -> Void) {
+    func transcribeFile(_ url: URL, realtime: Bool = false, done: @escaping (String?) -> Void) {
         SFSpeechRecognizer.requestAuthorization { status in
             DispatchQueue.main.async {
                 guard status == .authorized else {
@@ -268,6 +268,10 @@ final class SpeechEngine {
                 }
                 self.recognizer = recognizer
                 self.usesOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+                if realtime {
+                    self.feedInRealTime(url, recognizer: recognizer, done: done)
+                    return
+                }
                 let fileRequest = SFSpeechURLRecognitionRequest(url: url)
                 fileRequest.shouldReportPartialResults = true
                 fileRequest.addsPunctuation = false
@@ -288,6 +292,72 @@ final class SpeechEngine {
                     }
                 }
             }
+        }
+    }
+
+    /// Plays a file to the recogniser at the speed it was spoken, the way a microphone delivers it,
+    /// so that the times in the log can be compared with the audio (--audio-realtime).
+    ///
+    /// Logs `AUDIO-START` as the first samples go in: from then on, log time minus that time is the
+    /// position in the audio. When recognition finishes it logs one `WORD <n> <start> <end> <text>`
+    /// line per recognised word, in seconds of audio, which is when each word was really said.
+    private func feedInRealTime(_ url: URL, recognizer: SFSpeechRecognizer, done: @escaping (String?) -> Void) {
+        guard let file = try? AVAudioFile(forReading: url) else {
+            done("couldn\u{2019}t read \(url.lastPathComponent) as audio")
+            return
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.taskHint = .dictation
+        request.addsPunctuation = false
+        request.contextualStrings = contextualStrings
+        if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
+
+        var finished = false
+        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let result { self.onHypothesis?(result.bestTranscription.formattedString) }
+                guard !finished else { return }
+                if let result, result.isFinal {
+                    finished = true
+                    for (index, segment) in result.bestTranscription.segments.enumerated() {
+                        Log.write(String(format: "WORD %d %.3f %.3f %@", index, segment.timestamp,
+                                         segment.timestamp + segment.duration, segment.substring))
+                    }
+                    done(nil)
+                } else if let error {
+                    finished = true
+                    done(error.localizedDescription)
+                }
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let format = file.processingFormat
+            let chunk = AVAudioFrameCount(max(256, format.sampleRate * 0.04))
+            DispatchQueue.main.sync { Log.write("AUDIO-START") }
+            let start = ProcessInfo.processInfo.systemUptime
+            var fed = 0.0
+            func pace(_ frames: AVAudioFrameCount) {
+                fed += Double(frames) / format.sampleRate
+                let wait = start + fed - ProcessInfo.processInfo.systemUptime
+                if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+            }
+            while let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk) {
+                guard (try? file.read(into: buffer, frameCount: chunk)) != nil, buffer.frameLength > 0 else { break }
+                request.append(buffer)
+                pace(buffer.frameLength)
+            }
+            // A live microphone keeps delivering silence after the last word; without it the
+            // recogniser would be told the audio is over before it has reported that word.
+            for _ in 0..<38 {
+                guard let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk) else { break }
+                silence.frameLength = chunk
+                request.append(silence)
+                pace(chunk)
+            }
+            request.endAudio()
         }
     }
 }

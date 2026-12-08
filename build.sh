@@ -14,7 +14,7 @@ cd "$(dirname "$0")"
 mkdir -p build
 
 if [ "${1:-}" = "test" ]; then
-    swiftc -O -o build/tracker-tests Sources/ScriptModel.swift Sources/Tracker.swift Tests/main.swift
+    swiftc -O -o build/tracker-tests Sources/ScriptModel.swift Sources/Tracker.swift Sources/Actions.swift Tests/main.swift
     exec ./build/tracker-tests
 fi
 

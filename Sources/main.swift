@@ -5,6 +5,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var controller: PrompterController?
     private var recording: RecordingCoordinator?
     private var studio: StudioController?
+    private var bridge: BrowserBridge?
+    private var actions: ActionCenter?
     private var pendingFile: URL?
 
     private enum Tag: Int {
@@ -48,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         studio.scriptSummary = { [weak controller] in controller?.scriptSummary ?? "none" }
 
         if options.isDebug { recording.setDisplay(CGMainDisplayID()) }      // self-tests always record the main display
+        wireActions(controller: controller, recording: recording, studio: studio)
         buildMenu()
         controller.registerHotKeys()
         controller.show()
@@ -58,6 +61,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             studio.show(activate: false)
         }
         runDebugHooks()
+    }
+
+    /// Action cues: the browser bridge, the runner that posts events, and the centre that decides
+    /// what fires. They are off at every launch (the `--actions` self-test flag aside).
+    private func wireActions(controller: PrompterController, recording: RecordingCoordinator, studio: StudioController) {
+        let bridge = BrowserBridge()
+        let host = ActionRunner.Host(
+            setPanelPassThrough: { [weak controller] on in controller?.setActionPassThrough(on) },
+            obstructions: { [weak recording, weak studio] in
+                var list: [(name: String, frame: CGRect)] = []
+                if let frame = recording?.bubbleFrame { list.append((name: "the camera bubble", frame: ActionCenter.globalRect(frame))) }
+                if let studio, studio.isVisible { list.append((name: "the Studio window", frame: ActionCenter.globalRect(studio.window.frame))) }
+                return list
+            },
+            displayOrigin: { [weak recording] in
+                // Not `targetScreen`, which follows the pointer: the pointer is what these commands move.
+                let frame = (recording?.actionScreen ?? NSScreen.screens.first)?.frame ?? .zero
+                return ActionCenter.globalRect(frame).origin
+            },
+            warn: { [weak controller] text in controller?.toast(text, seconds: 6) })
+        let runner = ActionRunner(bridge: bridge, host: host)
+        runner.giveUpKeyboard = { [weak controller, weak recording] in
+            controller?.releaseKeyboard()
+            // The Studio (or a sheet, or the menu bar) has it: go back to the app that was in front before.
+            if NSApp.isActive { recording?.activateLastOtherApp() }
+        }
+        let actions = ActionCenter(runner: runner, bridge: bridge, options: options)
+        self.bridge = bridge
+        self.actions = actions
+
+        actions.toast = { [weak controller] text, seconds in controller?.toast(text, seconds: seconds) }
+        actions.setPanelPassThrough = { [weak controller] on in controller?.setArmedPassThrough(on) }
+        actions.observe { [weak studio] in studio?.refresh() }
+        controller.actions = actions
+        studio.actions = actions
+
+        recording.recordPointer = { [weak actions] in actions?.settings.recordPointer ?? true }
+        recording.onTakeStarted = { [weak actions] url, date in actions?.takeStarted(url: url, at: date) }
+        recording.onTakeFinished = { [weak actions] url in actions?.takeFinished(url: url) }
+
+        // Self-tests only: armed from the first moment, so a recorded file can drive the cues.
+        let mode = options.actionsMode.flatMap(ActionCenter.Mode.init(rawValue:)) ?? (options.fireAll != nil ? .dry : nil)
+        if let mode { actions.arm(mode) }
     }
 
     /// `open -a "Script Reader" my-script.md`, or a file dropped on the app icon.
@@ -85,7 +131,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Quitting is cancelled and asked for again once the file is closed, rather than deferred:
     /// a deferred quit parks the app in a nested run loop, where the callbacks that close the
     /// file may never be delivered.
+    ///
+    /// Action cues go first, the same way: they are disarmed, and a command that is in the middle of
+    /// a key press or a click gets a moment (200 ms at most) to let the key or the button go.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let actions, actions.stopForQuit({ NSApp.terminate(nil) }) {
+            return .terminateCancel
+        }
         guard let recording, recording.finishBeforeQuit({ NSApp.terminate(nil) }) else {
             return .terminateNow
         }
@@ -245,6 +297,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         \u{2303}\u{2325}\u{2318}R   back to the top of the script
         \u{2303}\u{2325}\u{2318}H   hide / show the script panel
         \u{2303}\u{2325}\u{2318}T   click-through (clicks pass to the app underneath)
+        \u{2303}\u{2325}\u{2318}A   arm / disarm action cues (also the emergency stop)
+        \u{2303}\u{2325}\u{2318}\u{2192}   run the next action cue by hand
 
         While recording, the red timer in the menu bar also stops it.
         """
@@ -275,6 +329,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 Log.write("studio snapshot written")
             }
         }
+        if let gap = options.fireAll, let actions {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                actions.fireAll(gap: gap) { _, failed in
+                    // Give the page a moment to act on the last click before its title is read.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.finishFireAll(failed: failed) }
+                }
+            }
+        }
+    }
+
+    private func finishFireAll(failed: Int) {
+        var passed = failed == 0
+        if let expected = options.expectTitle {
+            if actions?.mode != .live {
+                Log.write("TITLE not read (dry run)")       // a dry run clicked nothing and must not touch the browser
+            } else {
+                switch bridge?.frontTabTitle() {
+                case .success(let title):
+                    Log.write("TITLE \(title)")
+                    if title.contains(expected) {
+                        Log.write("PASS")
+                    } else {
+                        Log.write("FAIL expected \(expected)")
+                        passed = false
+                    }
+                case .failure(let failure):
+                    Log.write("TITLE unreadable: \(failure.message)")
+                    Log.write("FAIL expected \(expected)")
+                    passed = false
+                case nil:
+                    passed = false
+                }
+            }
+        }
+        if passed {
+            NSApp.terminate(nil)
+        } else {
+            controller?.shutDown()
+            recording?.shutDown()
+            exit(1)
+        }
+    }
+}
+
+// `--lint --script <file>`: say what every cue would do, without starting the app.
+do {
+    let options = LaunchOptions.parse(CommandLine.arguments)
+    if options.lint {
+        guard let path = options.scriptPath else {
+            FileHandle.standardError.write(Data("usage: ScriptReader --lint --script <file>\n".utf8))
+            exit(1)
+        }
+        guard let text = PrompterController.readText(URL(fileURLWithPath: path)) else {
+            FileHandle.standardError.write(Data("can't read \(path) as text\n".utf8))
+            exit(1)
+        }
+        let report = CueReport.lint(ScriptParser.parse(text, showCues: true))
+        print(report.text)
+        exit(report.broken > 0 ? 1 : 0)
     }
 }
 
