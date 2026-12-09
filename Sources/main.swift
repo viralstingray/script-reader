@@ -72,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             obstructions: { [weak recording, weak studio] in
                 var list: [(name: String, frame: CGRect)] = []
                 if let frame = recording?.bubbleFrame { list.append((name: "the camera bubble", frame: ActionCenter.globalRect(frame))) }
-                if let studio, studio.isVisible { list.append((name: "the Studio window", frame: ActionCenter.globalRect(studio.window.frame))) }
+                if let studio, studio.isInTheWay { list.append((name: "the Studio window", frame: ActionCenter.globalRect(studio.window.frame))) }
                 return list
             },
             displayOrigin: { [weak recording] in

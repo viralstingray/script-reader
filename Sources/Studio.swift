@@ -367,6 +367,9 @@ final class StudioController: NSObject, NSWindowDelegate {
     // MARK: Showing
 
     var isVisible: Bool { window.isVisible && !window.isMiniaturized }
+    /// Visible and on the Space being looked at: with the browser in full screen the Studio is on another
+    /// Space and covers nothing.
+    var isInTheWay: Bool { isVisible && window.isOnActiveSpace }
 
     func show(activate: Bool = true) {
         reloadDevices()

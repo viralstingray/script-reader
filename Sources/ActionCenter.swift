@@ -261,6 +261,7 @@ final class ActionCenter {
 
     func toggle() {
         if armed {
+            turnedOffByHand = true
             disarm(reason: "user", toast: "Actions off")
         } else {
             arm(.live)
@@ -303,10 +304,11 @@ final class ActionCenter {
         holdToken += 1
         mode = newMode
         armed = true
+        turnedOffByHand = false
         Log.write("ARMED mode=\(newMode.rawValue)")
         if newMode == .live {
-            // The panel floats over what is being demoed: it lets the mouse through for as long as actions are armed.
-            setPanelPassThrough?(true)
+            // (The panel lets the mouse through only while a pointer command runs.)
+            holdPassThrough()
             // Key presses go to whatever has the keyboard, and that must not be this app.
             if runner.holdsKeyboard() { runner.giveUpKeyboard() }
         }
@@ -333,7 +335,7 @@ final class ActionCenter {
         holdToken += 1
         firing.dropHolds()
         armed = false
-        setPanelPassThrough?(false)
+        holdPassThrough()
         runs = runs.filter { $0.value == .done || $0.value == .failed }      // what ran stays on show
         Log.write("DISARMED \(reason)")
         if let text { say(text) }
@@ -498,14 +500,31 @@ final class ActionCenter {
     // MARK: Takes
 
     /// A recording has started: from now on every command that runs is written to `<take>.events.json`.
+    /// The panel's buttons always work, armed or not, recording or not: it lets the mouse through only
+    /// command by command, while a pointer command is on its way (ActionRunner.withPanelPassThrough).
+    private var takeRunning = false
+    private func holdPassThrough() { setPanelPassThrough?(false) }
+
+    /// Set when the reader switches actions off by hand: only then does a take start without them.
+    private var turnedOffByHand = false
+
     func takeStarted(url: URL, at date: Date) {
+        // A take of a script that has action cues starts with them on: forgetting to arm ruins the take.
+        if !armed, !options.isDebug, !turnedOffByHand, cues.contains(where: { $0.isRunnable }) {
+            if arm(.live) { say("Actions on for this take \u{00B7} \u{2303}\u{2325}\u{2318}A turns them off", 5) }
+        }
+        takeRunning = true
+        holdPassThrough()
         takeToken += 1
         takes.start(take: url, at: date, token: takeToken)
     }
 
-    /// The recording is over (stopped, or it ended by itself). Actions go off with it.
+    /// The recording is over (stopped, or it ended by itself). Actions stay on, and cues that have
+    /// run stay run, so a recording can be made in several takes: stop, rest, start the next one.
     func takeFinished(url: URL?) {
-        disarm(reason: "recording stopped", toast: "Actions off: the recording stopped")
+        takeRunning = false
+        holdPassThrough()
+        Log.write("take finished; actions \(armed ? "stay armed" : "off")")
         // Behind whatever was running, so the command that was cut short is still written down.
         let token = takeToken
         queue.async { [takes] in takes.finish(token: token) }
