@@ -16,16 +16,42 @@ enum RecordingMode: String, CaseIterable {
     var usesScreen: Bool { self != .camera }
 }
 
+/// Where the camera picture is in a Screen + Camera recording. Unlike the mode, it can be changed
+/// at any moment, also in the middle of a take: all three are the same recording, the same file.
+enum CameraLayout: String, CaseIterable {
+    case full       // the camera fills the screen: the screen itself is not shown
+    case bubble     // the screen, with the camera as a round bubble on it
+    case hidden     // the screen alone; the camera stays on, ready to come back
+
+    var title: String {
+        switch self {
+        case .full: return "Full Screen"
+        case .bubble: return "Bubble"
+        case .hidden: return "Hidden"
+        }
+    }
+}
+
 // MARK: - Camera bubble
 
-/// The round camera picture used in Screen + Camera recordings. It is an ordinary window sitting
-/// on the screen, and the one window of this app that the screen recorder is told to keep, so
-/// what you see while recording is exactly what ends up in the video.
+/// The camera picture used in Screen + Camera recordings: a round bubble, or the whole screen. It
+/// is an ordinary window sitting on the screen, and the one window of this app that the screen
+/// recorder is told to keep, so what you see while recording is exactly what ends up in the video.
 final class CameraBubble: NSPanel {
     static let sizes: [(name: String, diameter: CGFloat)] = [("Small", 160), ("Medium", 220), ("Large", 300)]
+    /// As a bubble it floats just under the script panel.
+    static let bubbleLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
+    /// Filling the screen it has to cover the menu bar and its icons too. The script panel is above even that.
+    static let fullLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
 
     var onHide: (() -> Void)?
     var onResize: ((CGFloat) -> Void)?
+    /// Asked for from the right-click menu: fill the screen (true) or go back to the bubble (false).
+    var onFill: ((Bool) -> Void)?
+
+    /// True while the picture covers a whole display instead of being the bubble.
+    private(set) var fillsScreen = false
+    private var restingFrame: NSRect?           // where the bubble was before it filled the screen
 
     private let preview: AVCaptureVideoPreviewLayer
     private let bubbleView: BubbleView
@@ -40,7 +66,7 @@ final class CameraBubble: NSPanel {
         backgroundColor = .clear
         hasShadow = true
         isFloatingPanel = true
-        level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)     // just under the script panel
+        level = Self.bubbleLevel
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         hidesOnDeactivate = false
         isMovableByWindowBackground = true
@@ -89,32 +115,68 @@ final class CameraBubble: NSPanel {
         applyMirroring(mirrored)
         // A bubble remembered on a display that has since been unplugged would be out of reach.
         let reachable = NSScreen.screens.contains { $0.frame.intersection(frame).width >= frame.width / 2 }
-        if !reachable, let screen = NSScreen.main?.visibleFrame {
+        if !fillsScreen, !reachable, let screen = NSScreen.main?.visibleFrame {
             setFrameOrigin(NSPoint(x: screen.minX + 28, y: screen.minY + 28))
         }
         orderFrontRegardless()
         invalidateShadow()
     }
 
+    /// The whole of `screen` (menu bar, Dock and all), or back to the bubble where it was left.
+    /// Changing shape never shows or hides the window.
+    func setFillsScreen(_ fill: Bool, on screen: NSScreen?) {
+        if fill, let screen {
+            if !fillsScreen { restingFrame = frame }
+            fillsScreen = true
+            bubbleView.round = false
+            hasShadow = false
+            isMovableByWindowBackground = false
+            level = Self.fullLevel
+            if frame != screen.frame { setFrame(screen.frame, display: true) }
+        } else if !fill, fillsScreen {
+            fillsScreen = false
+            bubbleView.round = true
+            hasShadow = true
+            isMovableByWindowBackground = true
+            level = Self.bubbleLevel
+            if ignoresMouseEvents { ignoresMouseEvents = false }
+            if let restingFrame { setFrame(restingFrame, display: true) }
+            invalidateShadow()
+        }
+    }
+
     func setDiameter(_ diameter: CGFloat) {
-        let centre = NSPoint(x: frame.midX, y: frame.midY)
-        setFrame(NSRect(x: centre.x - diameter / 2, y: centre.y - diameter / 2, width: diameter, height: diameter), display: true)
+        let current = fillsScreen ? (restingFrame ?? frame) : frame
+        let centre = NSPoint(x: current.midX, y: current.midY)
+        let sized = NSRect(x: centre.x - diameter / 2, y: centre.y - diameter / 2, width: diameter, height: diameter)
+        if fillsScreen {
+            restingFrame = sized
+            return
+        }
+        setFrame(sized, display: true)
         invalidateShadow()
     }
 
     private func contextMenu() -> NSMenu {
         let menu = NSMenu()
-        for (index, size) in Self.sizes.enumerated() {
-            let item = NSMenuItem(title: size.name, action: #selector(pickSize(_:)), keyEquivalent: "")
+        func add(_ title: String, _ action: Selector) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
-            item.tag = index
-            item.state = abs(frame.width - size.diameter) < 1 ? .on : .off
             menu.addItem(item)
+            return item
         }
-        menu.addItem(.separator())
-        let hide = NSMenuItem(title: "Record Without Camera", action: #selector(hideBubble), keyEquivalent: "")
-        hide.target = self
-        menu.addItem(hide)
+        if fillsScreen {
+            _ = add("Back to the Bubble  (\u{2303}\u{2325}\u{2318}F)", #selector(leaveFullScreen))
+        } else {
+            for (index, size) in Self.sizes.enumerated() {
+                let item = add(size.name, #selector(pickSize(_:)))
+                item.tag = index
+                item.state = abs(frame.width - size.diameter) < 1 ? .on : .off
+            }
+            menu.addItem(.separator())
+            _ = add("Fill the Screen  (\u{2303}\u{2325}\u{2318}F)", #selector(enterFullScreen))
+        }
+        _ = add("Hide the Camera  (\u{2303}\u{2325}\u{2318}C)", #selector(hideBubble))
         return menu
     }
 
@@ -125,14 +187,20 @@ final class CameraBubble: NSPanel {
     }
 
     @objc private func hideBubble() { onHide?() }
+    @objc private func enterFullScreen() { onFill?(true) }
+    @objc private func leaveFullScreen() { onFill?(false) }
 }
 
 private final class BubbleView: NSView {
     var previewLayer: CALayer?
     var extraLayer: CALayer?
     var menuProvider: (() -> NSMenu?)?
+    /// A round bubble with a white rim that can be dragged about, or a plain rectangle that stays put.
+    var round = true {
+        didSet { needsLayout = true }
+    }
 
-    override var mouseDownCanMoveWindow: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { round }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func menu(for event: NSEvent) -> NSMenu? { menuProvider?() }
 
@@ -140,7 +208,8 @@ private final class BubbleView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer?.cornerRadius = bounds.width / 2
+        layer?.cornerRadius = round ? bounds.width / 2 : 0
+        layer?.borderWidth = round ? 3 : 0
         previewLayer?.frame = bounds
         extraLayer?.frame = bounds
         CATransaction.commit()
@@ -176,7 +245,7 @@ final class CountdownHUD {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)     // above the script panel
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.ignoresMouseEvents = true
         panel.sharingType = .none
@@ -214,6 +283,7 @@ final class RecordingCoordinator: NSObject {
         static let bubble = "bubbleDiameter"
         static let mirror = "mirrorCamera"
         static let bubbleFrame = "ScriptReaderBubble"
+        static let layout = "cameraLayout"
     }
 
     /// A recording will not start with less than this free, and stops itself when this little is left.
@@ -223,6 +293,13 @@ final class RecordingCoordinator: NSObject {
     // State, main queue only.
     private(set) var phase: Phase = .idle
     private(set) var mode: RecordingMode
+    /// Where the camera picture is in a Screen + Camera recording; see `setCameraLayout`.
+    private(set) var cameraLayout: CameraLayout
+    private var lastShownLayout: CameraLayout = .bubble       // what "show the camera again" goes back to
+    /// The take is paused: nothing is being recorded, and `elapsed` stands still. Only ever true while recording.
+    private(set) var isPaused = false
+    /// A pause or a resume has been asked for and is not finished yet.
+    private(set) var pauseBusy = false
     private(set) var cameraID: String?
     private(set) var microphoneID: String?
     private(set) var displayID: CGDirectDisplayID?          // nil: whichever display the pointer is on
@@ -251,6 +328,10 @@ final class RecordingCoordinator: NSObject {
     private var noticeTimer: Timer?
     private var activity: NSObjectProtocol?
     private var startedAt: Date?
+    private var pausedAt: Date?                 // when the pause that is on now began
+    private var pausedTotal: TimeInterval = 0   // earlier pauses of this take, added up
+    private var stopAfterPauseChange: String?   // a stop asked for while pausing or resuming; "" means no reason to report
+    private var captureEnded = false            // the take's last frame has been captured (its file may still be closing)
     private var currentURL: URL?
     private var stopReason: String?
     private var stopWhenStarted: String?        // a stop asked for while still starting; "" means no reason to report
@@ -278,14 +359,21 @@ final class RecordingCoordinator: NSObject {
     var onTakeStarted: ((URL, Date) -> Void)?
     /// The take is over: called once, the moment a stop is asked for, or when a recording ends by itself.
     var onTakeFinished: ((URL?) -> Void)?
+    /// The take has been paused, or is being recorded again, at the given moment.
+    var onTakePaused: ((Date) -> Void)?
+    var onTakeResumed: ((Date) -> Void)?
 
-    init(persist: Bool, mode: RecordingMode?, outputOverride: URL?, countdown: Int?, bubbleTestColor: NSColor?) {
+    init(persist: Bool, mode: RecordingMode?, outputOverride: URL?, countdown: Int?, bubbleTestColor: NSColor?,
+         cameraLayout: CameraLayout? = nil) {
         self.persist = persist
         self.outputOverride = outputOverride
         self.countdownOverride = countdown
         self.bubbleTestColor = bubbleTestColor
         let stored = persist ? defaults.string(forKey: Key.mode).flatMap(RecordingMode.init(rawValue:)) : nil
         self.mode = mode ?? stored ?? .screen
+        let storedLayout = persist ? defaults.string(forKey: Key.layout).flatMap(CameraLayout.init(rawValue:)) : nil
+        self.cameraLayout = cameraLayout ?? storedLayout ?? .bubble
+        if self.cameraLayout != .hidden { lastShownLayout = self.cameraLayout }
         self.cameraID = persist ? defaults.string(forKey: Key.camera) : nil
         self.microphoneID = persist ? defaults.string(forKey: Key.microphone) : nil
         let display = persist ? defaults.integer(forKey: Key.display) : 0
@@ -299,12 +387,23 @@ final class RecordingCoordinator: NSObject {
 
         camera.onFinished = { [weak self] url, message in self?.finished(url: url, message: message) }
         screen.onFinished = { [weak self] url, message in self?.finished(url: url, message: message) }
+        screen.onCaptureStopped = { [weak self] in
+            guard let self, self.phase == .finishing else { return }
+            self.captureEnded = true
+            self.applyCamera()          // a camera that filled the screen can let go of it now
+        }
+        let joining: () -> Void = { [weak self] in
+            guard let self, self.phase == .finishing else { return }
+            self.report("Joining the parts of the recording\u{2026}", 4)
+        }
+        screen.onJoining = joining
+        camera.onJoining = joining
         camera.onProblem = { [weak self] message in
             guard let self else { return }
             if self.phase == .recording {
                 // A camera-only take reports its own ending; a screen take carries on without the camera.
                 if self.mode == .both {
-                    self.report("The camera stopped (\(message)) \u{2014} the screen is still recording, but the bubble is frozen", 12)
+                    self.report("The camera stopped (\(message)) \u{2014} the screen is still recording, but the camera picture is frozen", 12)
                 }
                 return
             }
@@ -327,16 +426,27 @@ final class RecordingCoordinator: NSObject {
         // thread crashes inside AVFoundation, so every preview is attached here, before the
         // session can have been started, and only shown or hidden afterwards.
         let made = CameraBubble(session: camera.session, diameter: bubbleDiameter, testColor: bubbleTestColor)
-        made.onHide = { [weak self] in self?.setMode(.screen) }
+        made.onHide = { [weak self] in self?.setCameraLayout(.hidden) }
+        made.onFill = { [weak self] fill in self?.setCameraLayout(fill ? .full : .bubble) }
         made.onResize = { [weak self] diameter in
             guard let self, self.persist else { return }
             self.defaults.set(Double(diameter), forKey: Key.bubble)
         }
         if persist {
+            let fresh = made.frame
             made.setFrameUsingName(Key.bubbleFrame)
-            made.setFrameAutosaveName(Key.bubbleFrame)
+            // Only ever a bubble: anything else that was remembered is not a place to come back to.
+            if abs(made.frame.width - made.frame.height) > 1 || made.frame.width > 600 { made.setFrame(fresh, display: false) }
+            // Remembered by hand, and only as a bubble: filling the screen must not become "where it was".
+            centre.addObserver(self, selector: #selector(bubbleMoved), name: NSWindow.didMoveNotification, object: made)
+            centre.addObserver(self, selector: #selector(bubbleMoved), name: NSWindow.didResizeNotification, object: made)
         }
         bubble = made
+    }
+
+    @objc private func bubbleMoved() {
+        guard persist, let bubble, !bubble.fillsScreen else { return }
+        bubble.saveFrame(usingName: Key.bubbleFrame)
     }
 
     func observe(_ block: @escaping () -> Void) {
@@ -369,6 +479,49 @@ final class RecordingCoordinator: NSObject {
         if persist { defaults.set(new.rawValue, forKey: Key.mode) }
         Log.write("mode \(new.rawValue)")
         refreshCamera()
+    }
+
+    /// Where the camera picture is in a Screen + Camera recording: filling the screen, the round bubble,
+    /// or out of the picture. This is the one recording choice that also works in the middle of a take.
+    func setCameraLayout(_ new: CameraLayout) {
+        guard mode == .both else {
+            report("The camera picture is part of Screen + Camera recordings \u{2014} choose that in the Studio first", 6)
+            return
+        }
+        guard new != cameraLayout else { return }
+        cameraLayout = new
+        if new != .hidden { lastShownLayout = new }
+        if persist { defaults.set(new.rawValue, forKey: Key.layout) }
+        Log.write("camera layout \(new.rawValue)")
+        refreshCamera()
+        // Idle, a camera that will fill the screen is nowhere on it yet: say what the choice means.
+        if phase == .idle, studioIsVisible?() != true {
+            switch new {
+            case .full: report("The camera will fill the screen when recording starts", 4)
+            case .hidden: report("Camera hidden \u{2014} \u{2303}\u{2325}\u{2318}C brings it back", 4)
+            case .bubble: break
+            }
+        }
+    }
+
+    /// Between the whole screen and the bubble (a hidden camera comes back filling the screen).
+    func toggleCameraFull() {
+        setCameraLayout(cameraLayout == .full ? .bubble : .full)
+    }
+
+    /// In and out of the picture; it comes back the way it was last shown.
+    func toggleCameraShown() {
+        setCameraLayout(cameraLayout == .hidden ? lastShownLayout : .hidden)
+    }
+
+    /// While an action cue moves the pointer, a camera that fills the screen lets the mouse through to
+    /// the page behind it (the round bubble never does: a click under it is reported instead).
+    func setCameraPassThrough(_ on: Bool) {
+        guard let bubble else { return }
+        // Only ever written when it changes: a window whose flag has been set by hand stops letting
+        // clicks through its transparent corners, which the round bubble relies on.
+        let wanted = on && bubble.fillsScreen
+        if bubble.ignoresMouseEvents != wanted { bubble.ignoresMouseEvents = wanted }
     }
 
     func setCamera(_ id: String?) {
@@ -441,9 +594,9 @@ final class RecordingCoordinator: NSObject {
 
     private var outputDirectory: URL { outputOverride?.deletingLastPathComponent() ?? folder }
 
-    /// Where the camera bubble is on screen (Cocoa coordinates), or nil while it is not shown.
+    /// Where the camera bubble is on screen (Cocoa coordinates), or nil while it is not shown as a bubble.
     var bubbleFrame: NSRect? {
-        guard let bubble, bubble.isVisible else { return nil }
+        guard let bubble, bubble.isVisible, !bubble.fillsScreen else { return nil }
         return bubble.frame
     }
 
@@ -503,8 +656,23 @@ final class RecordingCoordinator: NSObject {
     private var cameraWanted: Bool {
         switch mode {
         case .screen: return false
-        case .both: return true
         case .camera: return phase != .idle || (studioIsVisible?() ?? false)
+        case .both:
+            switch cameraLayout {
+            case .bubble: return true
+            case .full: return phase != .idle || (studioIsVisible?() ?? false)      // idle, only the Studio shows it
+            case .hidden: return phase != .idle                                     // on for the whole take, ready to come back
+            }
+        }
+    }
+
+    /// True while a take is being counted in or recorded: the only time the camera may cover the screen.
+    /// It keeps covering it until the last frame has been captured, so the screen behind is never caught.
+    private var takeOnScreen: Bool {
+        switch phase {
+        case .countdown, .starting, .recording: return true
+        case .finishing: return !captureEnded
+        case .idle, .preparing: return false
         }
     }
 
@@ -590,12 +758,40 @@ final class RecordingCoordinator: NSObject {
         let usable = cameraWanted && cameraProblem == nil && (camera.hasCamera || cameraSimulated)
         if usable, phase == .idle || phase == .preparing { bubble?.applyMirroring(mirrorCamera) }
         camera.setRunning(usable && !cameraSimulated)
-        if usable, mode == .both {
-            showBubble()
-        } else {
-            bubble?.orderOut(nil)
-        }
+        placeCameraPicture(usable: usable)
         notify()
+    }
+
+    /// The camera window as the layout wants it: the bubble, the whole display, or not on screen.
+    private func placeCameraPicture(usable: Bool) {
+        guard let bubble else { return }
+        guard usable, mode == .both else {
+            bubble.orderOut(nil)
+            bubble.setFillsScreen(false, on: nil)
+            return
+        }
+        switch cameraLayout {
+        case .hidden:
+            bubble.orderOut(nil)
+        case .bubble:
+            bubble.setFillsScreen(false, on: nil)
+            // Brought back in the middle of a take, it has to be on the display that is being recorded.
+            if takeOpen, let recorded = takeDisplay.flatMap({ id in NSScreen.screens.first { Self.displayNumber($0) == id } }),
+               recorded.frame.intersection(bubble.frame).width < bubble.frame.width / 2 {
+                bubble.setFrameOrigin(NSPoint(x: recorded.visibleFrame.minX + 28, y: recorded.visibleFrame.minY + 28))
+            }
+            showBubble()
+        case .full:
+            let display = takeDisplay.flatMap { id in NSScreen.screens.first { Self.displayNumber($0) == id } } ?? targetScreen
+            if takeOnScreen, let display {
+                bubble.setFillsScreen(true, on: display)
+                showBubble()
+            } else {
+                // Idle, the Studio shows the camera instead: a window over everything would hide the Studio too.
+                bubble.orderOut(nil)
+                bubble.setFillsScreen(false, on: nil)
+            }
+        }
     }
 
     private func showBubble() {
@@ -643,6 +839,7 @@ final class RecordingCoordinator: NSObject {
             return
         }
         phase = .preparing
+        takeDisplay = nil       // the last take's display says nothing about this one
         notify()
 
         let proceed: () -> Void = { [weak self] in
@@ -686,7 +883,7 @@ final class RecordingCoordinator: NSObject {
         }
         phase = .countdown(remaining)
         hud.show(remaining, on: targetScreen)
-        notify()
+        applyCamera()       // a camera that fills the screen takes its place now, under the countdown
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
             guard let self, case .countdown = self.phase else {
                 timer.invalidate()
@@ -719,24 +916,29 @@ final class RecordingCoordinator: NSObject {
 
     private func start() {
         phase = .starting
+        captureEnded = false
         notify()
         let url = nextURL()
         currentURL = url
-        Log.write("recording starting mode=\(mode.rawValue) -> \(url.lastPathComponent)")
+        Log.write("recording starting mode=\(mode.rawValue)\(mode == .both ? " camera=\(cameraLayout.rawValue)" : "") -> \(url.lastPathComponent)")
 
         takeDisplay = nil
         if mode == .camera {
             camera.startRecording(to: url) { [weak self] error in self?.didStart(error) }
             return
         }
+        takeDisplay = Self.displayNumber(targetScreen)      // worked out once: the pointer may be elsewhere a moment later
         var included: [CGWindowID] = []
         if mode == .both {
-            if let bubble, let target = targetScreen, target.frame.intersection(bubble.frame).width < bubble.frame.width / 2 {
+            if cameraLayout == .bubble, let bubble, let target = targetScreen,
+               target.frame.intersection(bubble.frame).width < bubble.frame.width / 2 {
                 bubble.setFrameOrigin(NSPoint(x: target.visibleFrame.minX + 28, y: target.visibleFrame.minY + 28))
                 report("Moved the camera bubble onto the display being recorded", 5)
             }
-            guard let id = bubble?.windowID, bubble?.isVisible == true else {
-                didStart("the camera bubble isn\u{2019}t on screen")
+            applyCamera()       // a camera that fills the screen fills the display that is about to be recorded
+            // Hidden, the window is still let into the recording, so the camera can come back mid-take.
+            guard let bubble, let id = bubble.windowID, cameraLayout == .hidden || bubble.isVisible else {
+                didStart("the camera picture isn\u{2019}t on screen")
                 return
             }
             included = [id]
@@ -745,7 +947,6 @@ final class RecordingCoordinator: NSObject {
         // The window list only reliably includes shareable windows, so the script panel is
         // shareable for the moment it takes to build the exclusion filter, then hidden again.
         setPanelShareable?(true)
-        takeDisplay = Self.displayNumber(targetScreen)      // worked out once: the pointer may be elsewhere a moment later
         screen.start(displayID: takeDisplay, excludedProcess: ProcessInfo.processInfo.processIdentifier,
                      includedWindows: included, microphone: microphone, microphoneID: microphoneID,
                      framesPerSecond: framesPerSecond, showsCursor: recordPointer?() ?? true,
@@ -797,6 +998,11 @@ final class RecordingCoordinator: NSObject {
         bytesWritten = 0
         warnedLowDisk = false
         stopReason = nil
+        isPaused = false
+        pauseBusy = false
+        pausedAt = nil
+        pausedTotal = 0
+        stopAfterPauseChange = nil
         // Hours of talking to a camera involve no keyboard or mouse: without this the display,
         // and then the Mac, would go to sleep in the middle of the take.
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
@@ -806,11 +1012,12 @@ final class RecordingCoordinator: NSObject {
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         Log.write("recording started")
-        let what = mode == .camera ? "Recording the camera" : "Recording the screen \u{2014} this panel is left out"
-        report("\(what) \u{00B7} \u{2303}\u{2325}\u{2318}S to stop", 4)
+        var what = mode == .camera ? "Recording the camera" : "Recording the screen \u{2014} this panel is left out"
+        if mode == .both, cameraLayout == .full { what = "Recording your camera, full screen" }
+        report("\(what) \u{00B7} \u{2303}\u{2325}\u{2318}S stops, \u{2303}\u{2325}\u{2318}P pauses", 4)
         // A take with no narration is worse than no take: say so while there is still time to fix it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { [weak self] in
-            guard let self, self.phase == .recording, !self.microphoneAlive else { return }
+            guard let self, self.phase == .recording, !self.isPaused, !self.pauseBusy, !self.microphoneAlive else { return }
             Log.write("recording: no microphone audio after 4.5s")
             self.report("No microphone audio is arriving \u{2014} this take is video only so far", 9)
         }
@@ -823,10 +1030,16 @@ final class RecordingCoordinator: NSObject {
 
     // MARK: While recording
 
+    /// How much has been recorded: the time since the take started, less the time spent paused.
+    private func recordedSeconds() -> TimeInterval {
+        guard let startedAt else { return elapsed }
+        return max(0, (pausedAt ?? Date()).timeIntervalSince(startedAt) - pausedTotal)
+    }
+
     private func tick() {
-        guard phase == .recording, let startedAt else { return }
-        elapsed = Date().timeIntervalSince(startedAt)
-        if let currentURL { bytesWritten = Self.fileSize(currentURL) }
+        guard phase == .recording, startedAt != nil else { return }
+        elapsed = recordedSeconds()
+        bytesWritten = mode == .camera ? camera.bytesOnDisk : screen.bytesOnDisk     // every part, when the take has been paused
         if mode == .camera { _ = camera.sampleMicrophoneLevel() }
         if Int(elapsed) % 5 == 0 { freeBytes = Self.freeSpace(at: outputDirectory) }
 
@@ -844,12 +1057,95 @@ final class RecordingCoordinator: NSObject {
 
     func stop(reason: String? = nil) {
         guard phase == .recording else { return }
+        if pauseBusy {
+            // Half way into or out of a pause: stop the moment that has finished.
+            stopAfterPauseChange = reason ?? ""
+            return
+        }
         phase = .finishing
         stopReason = reason
-        Log.write("recording stopping \(reason ?? "")")
+        Log.write("recording stopping \(reason ?? "")\(isPaused ? " (while paused)" : "")")
         announceTakeEnd()
         notify()
         if mode == .camera { camera.stopRecording() } else { screen.stop() }
+    }
+
+    // MARK: Pause
+
+    /// True when the pause button would do something.
+    var canPause: Bool { phase == .recording && !pauseBusy }
+
+    /// Pause the take, or carry on with it. Paused, nothing is recorded at all; the finished take is
+    /// still one file, with the paused time simply not in it.
+    func togglePause() {
+        guard canPause else { return }
+        pauseBusy = true
+        notify()
+        if isPaused { resume() } else { pause() }
+    }
+
+    private func pause() {
+        let asked = Date()
+        Log.write("recording pausing")
+        let done: (String?) -> Void = { [weak self] error in
+            guard let self else { return }
+            self.pauseBusy = false
+            guard self.phase == .recording else { return }      // the recording ended instead
+            if let error {
+                Log.write("pause failed: \(error)")
+                self.report("Couldn\u{2019}t pause: \(error) \u{2014} still recording", 8)
+            } else {
+                self.isPaused = true
+                self.pausedAt = asked
+                self.onTakePaused?(asked)
+                Log.write("recording paused at \(String(format: "%.2f", self.recordedSeconds()))")
+                self.report("Paused \u{2014} nothing is being recorded \u{00B7} \u{2303}\u{2325}\u{2318}P carries on, \u{2303}\u{2325}\u{2318}S stops", 6)
+            }
+            self.afterPauseChange()
+        }
+        if mode == .camera { camera.pauseRecording(done) } else { screen.pause(done) }
+    }
+
+    private func resume() {
+        Log.write("recording resuming")
+        let done: (String?) -> Void = { [weak self] error in
+            guard let self else { return }
+            self.pauseBusy = false
+            guard self.phase == .recording else { return }
+            if let error {
+                Log.write("resume failed: \(error)")
+                self.report("Couldn\u{2019}t carry on recording: \(error) \u{2014} still paused; \u{2303}\u{2325}\u{2318}S saves what there is", 10)
+            } else {
+                let now = Date()
+                if let pausedAt = self.pausedAt { self.pausedTotal += now.timeIntervalSince(pausedAt) }
+                self.pausedAt = nil
+                self.isPaused = false
+                self.onTakeResumed?(now)
+                Log.write("recording resumed")
+                self.report("Recording again", 3)
+            }
+            self.afterPauseChange()
+        }
+        if mode == .camera {
+            camera.resumeRecording(done)
+        } else {
+            // As at the start: the script panel is shareable for the moment the exclusion filter is built.
+            setPanelShareable?(true)
+            screen.resume { [weak self] error in
+                self?.setPanelShareable?(false)
+                done(error)
+            }
+        }
+    }
+
+    private func afterPauseChange() {
+        elapsed = recordedSeconds()
+        updateStatusItem()
+        notify()
+        if let reason = stopAfterPauseChange {
+            stopAfterPauseChange = nil
+            stop(reason: reason.isEmpty ? nil : reason)
+        }
     }
 
     private func finished(url: URL?, message: String?) {
@@ -859,7 +1155,7 @@ final class RecordingCoordinator: NSObject {
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
         removeStatusItem()
-        if let startedAt { elapsed = Date().timeIntervalSince(startedAt) }
+        if startedAt != nil { elapsed = recordedSeconds() }
         let silent = !microphoneAlive
         let why = stopReason ?? message
         announceTakeEnd()       // a recording that ended by itself never went through stop()
@@ -867,6 +1163,12 @@ final class RecordingCoordinator: NSObject {
         startedAt = nil
         currentURL = nil
         stopReason = nil
+        isPaused = false
+        pauseBusy = false
+        pausedAt = nil
+        pausedTotal = 0
+        stopAfterPauseChange = nil
+        captureEnded = false
         Log.write("recording finished: \(url?.path ?? "no file") length=\(Self.clock(elapsed)) microphone=\(!silent) \(why ?? "")")
 
         if let url {
@@ -975,9 +1277,11 @@ final class RecordingCoordinator: NSObject {
 
     private func updateStatusItem() {
         statusItem?.button?.attributedTitle = NSAttributedString(
-            string: "\u{25CF} \(Self.clock(elapsed))",
-            attributes: [.foregroundColor: NSColor.systemRed,
+            string: "\(isPaused ? "\u{2016}" : "\u{25CF}") \(Self.clock(elapsed))",
+            attributes: [.foregroundColor: isPaused ? NSColor.systemOrange : NSColor.systemRed,
                          .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)])
+        statusItem?.button?.toolTip = isPaused ? "Script Reader is paused \u{2014} click to stop and save"
+                                               : "Script Reader is recording \u{2014} click to stop"
     }
 
     private func removeStatusItem() {

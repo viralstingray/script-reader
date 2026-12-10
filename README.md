@@ -5,7 +5,8 @@ A teleprompter and recorder for making demo and talking-head videos on macOS, in
 - **Script panel**: floats over everything, listens to you read, highlights the word you are on
   and scrolls by itself. It is left out of screen recordings.
 - **Recorder**: records your camera, your screen, or your screen with your camera in a corner,
-  for as long as you like. Nothing leaves this Mac.
+  for as long as you like. In one take the camera can fill the screen, shrink to a bubble or leave
+  the picture, and the take can be paused. Nothing leaves this Mac.
 - **Action cues**: a cue in the script can press a key or click a button in the browser when your
   voice reaches it, so a demo is recorded hands-off. Off until you arm them, or until you start
   recording a script that has them.
@@ -34,7 +35,7 @@ until you stop it.
 |---|---|---|
 | **Camera** | Camera + microphone. Park the script panel under the lens and read. | `Camera <date>.mov` |
 | **Screen** | One display + microphone. System sound is not recorded. | `Screen <date>.mp4` |
-| **Screen + Camera** | The display, with your camera as a round bubble you can drag and resize (right-click it). | `Screen <date>.mp4` |
+| **Screen + Camera** | The display and your camera. The camera is a round bubble you can drag and resize (right-click it), or it fills the screen, or it is hidden: see below. | `Screen <date>.mp4` |
 
 Stop with any of: **⌃⌥⌘S** from any app, the red timer in the menu bar, the Studio's Stop button,
 or the record button on the script panel. Takes are saved to `~/Movies/Script Reader/`
@@ -47,7 +48,59 @@ it in the Finder.
 
 In the screen modes the Studio window steps aside when recording starts and the app you were in
 comes back to the front. Script Reader's own windows (script panel, Studio, countdown, menu bar
-timer) are excluded from the capture; the camera bubble is the one exception.
+timer) are excluded from the capture; the camera picture is the one exception.
+
+### Camera full screen, bubble, or hidden
+
+In **Screen + Camera** the camera picture has three layouts, and you can switch between them at
+any moment, also in the middle of a take. It stays one recording and one file.
+
+| Layout | What the video shows | Switch |
+|---|---|---|
+| **Full Screen** | Only your camera. It covers the whole display, menu bar and Dock included, so nothing of the screen is shown. | **⌃⌥⌘F** to and from the bubble |
+| **Bubble** | The screen, with you in a round bubble. | |
+| **Hidden** | The screen alone. The camera stays on, ready to come back. | **⌃⌥⌘C** out of and back into the picture |
+
+So a take can open on you alone, cut to the screen with you in the corner, and drop the camera
+for a detailed part, without stopping.
+
+- Choose the starting layout in the Studio (**Camera picture**, under the mode). With Full Screen
+  chosen the Studio shows the camera; it takes over the display only when the countdown starts,
+  and lets go when the take ends.
+- While recording: the shortcuts, the two camera buttons on the script panel (they are there only
+  in this mode), a right-click on the camera picture, or the View menu.
+- ⌃⌥⌘C brings the camera back the way it was last shown. ⌃⌥⌘F on a hidden camera brings it back
+  filling the screen.
+- The script panel stays above the full-screen camera, so you can keep reading. While the camera
+  covers the screen your own clicks land on it, not on what is behind it; keys still go to the
+  app in front. An action cue's click does go through to the page behind.
+- The switch is a hard cut in the video, the same instant you make it.
+- A full-screen camera is the camera picture scaled up to the display and recorded as part of the
+  screen, so it is as sharp as the camera, not as the display. It is mirrored or not as the
+  bubble is (`mirrorCamera`).
+
+### Pausing
+
+**⌃⌥⌘P** pauses and carries on, in every mode. So do the pause button on the script panel (next
+to the record button while a take is running), the Studio's Pause button and File › Pause Recording.
+
+- Paused, **nothing is recorded at all**: the capture is stopped and the file is closed. The
+  badge on the panel says `PAUSED` in orange and the clock stands still. Wait for it before doing
+  anything that must not be in the video: it follows the key press by a fraction of a second.
+- Carrying on takes a moment too: about a quarter of a second for the screen, about a second for
+  a camera-only take. Start speaking when the badge is back to `REC`.
+- Voice tracking is held with the take and starts again with it, so nothing said during the
+  pause moves the script or fires a cue. ⌃⌥⌘→ still runs the next cue by hand.
+- Change anything you like while paused, including the camera layout. The video cuts straight
+  from the frame before the pause to the frame after it.
+- Stopping while paused (⌃⌥⌘S) saves what there is.
+- The finished take is **one file**, with the paused time simply not in it. Behind that, each
+  stretch between pauses is written as its own part (`Screen <date>.mp4`, then
+  `Screen <date> part 2.mp4`, and so on) and the parts are joined when you stop, without
+  re-encoding. The join needs free disk space of about the size of the take, and a few seconds
+  for a long one. If it cannot be done the parts are left as they are and the app says so. A
+  recording that is never paused is written exactly as before, with no join.
+- If the app is killed while a paused take is open, the parts stay on disk under those names.
 
 ### Recording for a long time
 
@@ -82,6 +135,9 @@ Click any word to jump there. Drag the panel anywhere; resize from the edges.
 | Shortcut (works from any app) | |
 |---|---|
 | ⌃⌥⌘ S | start / stop recording |
+| ⌃⌥⌘ P | pause / carry on recording |
+| ⌃⌥⌘ F | camera fills the screen / back to the bubble (Screen + Camera) |
+| ⌃⌥⌘ C | camera out of / back into the picture (Screen + Camera) |
 | ⌃⌥⌘ L | start / pause voice tracking |
 | ⌃⌥⌘ ↑ / ↓ | previous / next sentence |
 | ⌃⌥⌘ R | back to the top |
@@ -257,15 +313,17 @@ and the recording carries on.
 
 The pointer is part of screen recordings (`recordPointer`, below, leaves it out). While a take is
 being recorded, every command that runs is written to `<take name>.events.json` beside it. The
-file holds `take`, `started` and a list of `events`, each with `t` (seconds since the recording
-started), `cue`, `command`, `result` (`ok`, `failed: …`, `cancelled` or `dry`) and `duration`. No
-file is written for a take in which nothing ran.
+file holds `take`, `started` and a list of `events`, each with `t` (seconds into the recording),
+`cue`, `command`, `result` (`ok`, `failed: …`, `cancelled` or `dry`) and `duration`. `t` is a
+position in the file: time spent paused is left out, and a cue run by hand during a pause gets
+the time of the pause. No file is written for a take in which nothing ran.
 
 ### Recording in several takes
 
 Stop when you need a break (⌃⌥⌘S) and start again: the script stays where you stopped, actions
 stay armed, and cues that have already run do not run again. Each take is its own file, to be
-joined in the edit.
+joined in the edit. For a break that should stay in the same file, pause instead (⌃⌥⌘P, see
+Pausing).
 
 ### Trying a script without touching anything
 
@@ -374,7 +432,7 @@ look on: `tccutil reset Accessibility local.scriptreader` and
 defaults write local.scriptreader countdownSeconds -int 0   # 0-10, default 3
 defaults write local.scriptreader recordingFPS -int 60      # screen recordings, default 30
 defaults write local.scriptreader cameraCodec h264          # camera recordings, default HEVC
-defaults write local.scriptreader mirrorCamera -bool false  # camera bubble, default mirrored (the Studio preview always is)
+defaults write local.scriptreader mirrorCamera -bool false  # camera bubble and full-screen camera, default mirrored (the Studio preview always is)
 defaults write local.scriptreader locale en-GB              # recognition language, read at launch
 defaults write local.scriptreader actionLeadWords -int 1    # words early an action cue fires, 0-5, default 1
 defaults write local.scriptreader pointerSpeed -float 1.0   # multiplies pointer travel time (0.5 is twice as fast), 0.1-5
@@ -401,9 +459,9 @@ default input.
 | `ActionRunner.swift` | carries out one command: keys, typing, pointer travel, clicks, scrolling |
 | `BrowserBridge.swift` | finds elements, switches tabs and navigates in a Chromium-family browser through Apple events |
 | `ActionCenter.swift` | arming, the command queue, the readiness list, the log and `events.json` |
-| `CameraRecorder.swift` | camera session, camera-only recordings |
-| `ScreenRecorder.swift` | screen recordings with this app excluded |
-| `Recording.swift` | the recording state machine, camera bubble, countdown, disk and sleep guards |
+| `CameraRecorder.swift` | camera session, camera-only recordings and their pause (parts) |
+| `ScreenRecorder.swift` | screen recordings with this app excluded, their pause (parts), and `TakeJoiner`, which joins the parts of a paused recording without re-encoding |
+| `Recording.swift` | the recording state machine, pause and resume, the camera picture (bubble, full screen, hidden), countdown, disk and sleep guards |
 | `Studio.swift`, `main.swift` | the Studio window, menus, wiring |
 
 Tracking: each partial transcript's last ten words are locally aligned (Smith-Waterman) against the
@@ -420,11 +478,17 @@ Run the binary directly (`build/Script Reader.app/Contents/MacOS/ScriptReader`):
   logs every cursor move.
 - `--mode camera|screen|both --record <seconds> --out <file> --log <file>` makes a recording with
   no clicks and quits. `--out` replaces a file already at that path.
-- `--marker` paints the script panel flat green and `--bubble-test` makes the camera bubble flat
+- `--marker` paints the script panel flat green and `--bubble-test` makes the camera picture flat
   magenta without opening the camera, so a recording can be checked by sampling colours instead
   of looking at it.
-- `--snapshot <png>`, `--studio-snapshot <png>`, `--capture-visible`, `--toolbar`, `--cursor <n>`,
-  `--frame x,y,w,h`, `--countdown <n>`, `--no-studio`, `--exit-after <s>`.
+- `--camera-layout full|bubble|hidden` sets the camera picture a Screen + Camera take starts
+  with. `--during "2=pause,4=resume,5=bubble"` does things that many seconds into the `--record`
+  take: `pause`, `resume`, or a layout name. The log then has `DURING <what>`,
+  `recording paused at <seconds>`, `recording resumed`, `camera layout <name>` and, when parts
+  were joined, `joining N parts into <file>` and `joined`.
+- `--snapshot <png>`, `--studio-snapshot <png>`, `--snapshot-at <s>` (when to take them),
+  `--capture-visible`, `--toolbar`, `--cursor <n>`, `--frame x,y,w,h`, `--countdown <n>`,
+  `--no-studio`, `--exit-after <s>`.
 - `--lint --script <file>` prints every cue and what it parsed to, without starting the app.
   Exit status 1 if a cue is broken or the file cannot be read.
 - `--actions dry|live` starts with actions armed. `dry` logs `FIRE cue N: <command>` and runs

@@ -10,7 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var pendingFile: URL?
 
     private enum Tag: Int {
-        case record = 1, panel, listen, folder, modeCamera = 10, modeScreen, modeBoth
+        case record = 1, panel, listen, folder, pause, modeCamera = 10, modeScreen, modeBoth
+        case layoutFull = 20, layoutBubble, layoutHidden
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -20,13 +21,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             mode: options.mode.flatMap(RecordingMode.init(rawValue:)),
             outputOverride: options.outputPath.map { URL(fileURLWithPath: $0) },
             countdown: options.countdown ?? (options.isDebug ? 0 : nil),
-            bubbleTestColor: options.bubbleTest ? NSColor(srgbRed: 1, green: 0, blue: 1, alpha: 1) : nil)
+            bubbleTestColor: options.bubbleTest ? NSColor(srgbRed: 1, green: 0, blue: 1, alpha: 1) : nil,
+            cameraLayout: options.cameraLayout.flatMap(CameraLayout.init(rawValue:)))
         let studio = StudioController(recording: recording)
         self.controller = controller
         self.recording = recording
         self.studio = studio
 
         controller.onToggleRecording = { [weak recording] in recording?.toggle() }
+        controller.onTogglePause = { [weak recording] in recording?.togglePause() }
+        controller.onToggleCameraFull = { [weak recording] in recording?.toggleCameraFull() }
+        controller.onToggleCameraShown = { [weak recording] in recording?.toggleCameraShown() }
         controller.onScriptChanged = { [weak studio] in studio?.refresh() }
         controller.onVisibilityChanged = { [weak studio] in studio?.refresh() }
 
@@ -39,7 +44,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         recording.onDevicesChanged = { [weak studio] in studio?.reloadDevices() }
         recording.observe { [weak controller, weak recording, weak studio] in
             guard let recording else { return }
-            controller?.setRecordingBadge(recording.phase == .recording, elapsed: RecordingCoordinator.clock(recording.elapsed))
+            controller?.setRecordingBadge(recording.phase == .recording, paused: recording.isPaused,
+                                          elapsed: RecordingCoordinator.clock(recording.elapsed))
+            controller?.setCameraLayout(recording.mode == .both ? recording.cameraLayout : nil)
             studio?.refresh()
         }
 
@@ -68,7 +75,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func wireActions(controller: PrompterController, recording: RecordingCoordinator, studio: StudioController) {
         let bridge = BrowserBridge()
         let host = ActionRunner.Host(
-            setPanelPassThrough: { [weak controller] on in controller?.setActionPassThrough(on) },
+            setPanelPassThrough: { [weak controller, weak recording] on in
+                controller?.setActionPassThrough(on)
+                recording?.setCameraPassThrough(on)     // a camera that fills the screen lets the pointer through too
+            },
             obstructions: { [weak recording, weak studio] in
                 var list: [(name: String, frame: CGRect)] = []
                 if let frame = recording?.bubbleFrame { list.append((name: "the camera bubble", frame: ActionCenter.globalRect(frame))) }
@@ -99,7 +109,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
         recording.recordPointer = { [weak actions] in actions?.settings.recordPointer ?? true }
         recording.onTakeStarted = { [weak actions] url, date in actions?.takeStarted(url: url, at: date) }
-        recording.onTakeFinished = { [weak actions] url in actions?.takeFinished(url: url) }
+        recording.onTakeFinished = { [weak actions, weak controller] url in
+            actions?.takeFinished(url: url)
+            controller?.recordingEnded()
+        }
+        recording.onTakePaused = { [weak actions, weak controller] date in
+            actions?.takePaused(at: date)
+            controller?.recordingPaused(true)
+        }
+        recording.onTakeResumed = { [weak actions, weak controller] date in
+            actions?.takeResumed(at: date)
+            controller?.recordingPaused(false)
+        }
 
         // Self-tests only: armed from the first moment, so a recorded file can drive the cues.
         let mode = options.actionsMode.flatMap(ActionCenter.Mode.init(rawValue:)) ?? (options.fireAll != nil ? .dry : nil)
@@ -185,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         add(file, "Paste Script", #selector(pasteScript), "v", [.command, .shift])
         file.addItem(.separator())
         add(file, "Start Recording", #selector(toggleRecording), "r", tag: .record)
+        add(file, "Pause Recording", #selector(togglePause), tag: .pause)
         add(file, "Record Camera", #selector(pickMode(_:)), "1", tag: .modeCamera)
         add(file, "Record Screen", #selector(pickMode(_:)), "2", tag: .modeScreen)
         add(file, "Record Screen + Camera", #selector(pickMode(_:)), "3", tag: .modeBoth)
@@ -207,6 +229,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         view.addItem(.separator())
         add(view, "Bigger Text", #selector(biggerText), "+")
         add(view, "Smaller Text", #selector(smallerText), "-")
+        view.addItem(.separator())
+        // Screen + Camera recordings; these also work in the middle of a take.
+        add(view, "Camera Fills the Screen", #selector(pickLayout(_:)), tag: .layoutFull)
+        add(view, "Camera as a Bubble", #selector(pickLayout(_:)), tag: .layoutBubble)
+        add(view, "Camera Hidden", #selector(pickLayout(_:)), tag: .layoutHidden)
 
         let window = menu("Window")
         add(window, "Studio", #selector(showStudio), "0")
@@ -233,6 +260,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 item.title = "Stop Recording"
                 return false
             }
+        case .pause:
+            item.title = recording.isPaused ? "Resume Recording" : "Pause Recording"
+            return recording.canPause
+        case .layoutFull, .layoutBubble, .layoutHidden:
+            item.state = recording.mode == .both && Self.layout(for: tag) == recording.cameraLayout ? .on : .off
+            return recording.mode == .both
         case .panel:
             item.title = controller?.isPanelVisible == true ? "Hide Script Panel" : "Show Script Panel"
         case .folder:
@@ -252,6 +285,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case .modeBoth: return .both
         default: return .screen
         }
+    }
+
+    private static func layout(for tag: Tag) -> CameraLayout {
+        switch tag {
+        case .layoutFull: return .full
+        case .layoutHidden: return .hidden
+        default: return .bubble
+        }
+    }
+
+    @objc private func togglePause() { recording?.togglePause() }
+
+    @objc private func pickLayout(_ sender: NSMenuItem) {
+        guard let tag = Tag(rawValue: sender.tag) else { return }
+        recording?.setCameraLayout(Self.layout(for: tag))
     }
 
     @objc private func openScript() { controller?.chooseFile() }
@@ -292,6 +340,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         alert.messageText = "Shortcuts that work from any app"
         alert.informativeText = """
         \u{2303}\u{2325}\u{2318}S   start / stop recording
+        \u{2303}\u{2325}\u{2318}P   pause / carry on recording
+        \u{2303}\u{2325}\u{2318}F   camera fills the screen / back to the bubble
+        \u{2303}\u{2325}\u{2318}C   camera out of / into the picture
         \u{2303}\u{2325}\u{2318}L   start / pause voice tracking
         \u{2303}\u{2325}\u{2318}\u{2191} \u{2193}   previous / next sentence
         \u{2303}\u{2325}\u{2318}R   back to the top of the script
@@ -300,6 +351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         \u{2303}\u{2325}\u{2318}A   arm / disarm action cues (also the emergency stop)
         \u{2303}\u{2325}\u{2318}\u{2192}   run the next action cue by hand
 
+        The two camera shortcuts are for Screen + Camera recordings and work in the middle of a take.
         While recording, the red timer in the menu bar also stops it.
         """
         alert.runModal()
@@ -311,10 +363,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let recording, let studio else { return }
         if let seconds = options.recordSeconds {
             var scheduled = false
+            // `--during "2=pause,4=resume,5=bubble"`: seconds into the take, then pause, resume, or a camera layout.
+            let steps: [(Double, String)] = (options.during ?? "").split(separator: ",").compactMap { step in
+                let pair = step.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                guard pair.count == 2, let at = Double(pair[0]) else { return nil }
+                return (at, pair[1])
+            }
             recording.observe { [weak recording] in
                 guard let recording, !scheduled, recording.phase == .recording else { return }
                 scheduled = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { recording.stop() }
+                for (at, what) in steps {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + at) {
+                        Log.write("DURING \(what)")
+                        switch what {
+                        case "pause": if !recording.isPaused { recording.togglePause() }
+                        case "resume": if recording.isPaused { recording.togglePause() }
+                        default: if let layout = CameraLayout(rawValue: what) { recording.setCameraLayout(layout) }
+                        }
+                    }
+                }
             }
             recording.onFinished = { url in
                 Log.write("RECORDED \(url?.path ?? "nothing")")
@@ -323,7 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { recording.toggle() }
         }
         if let path = options.studioSnapshotPath {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (options.snapshotAt ?? 2.0)) {
                 guard let png = studio.snapshotPNG() else { return }
                 try? png.write(to: URL(fileURLWithPath: path))
                 Log.write("studio snapshot written")

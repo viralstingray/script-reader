@@ -519,6 +519,11 @@ final class ActionCenter {
         takes.start(take: url, at: date, token: takeToken)
     }
 
+    /// The recording is paused, or going again. Times in `<take>.events.json` are positions in the
+    /// file, so the time spent paused is left out of them.
+    func takePaused(at date: Date) { takes.pause(at: date) }
+    func takeResumed(at date: Date) { takes.resume(at: date) }
+
     /// The recording is over (stopped, or it ended by itself). Actions stay on, and cues that have
     /// run stay run, so a recording can be made in several takes: stop, rest, start the next one.
     func takeFinished(url: URL?) {
@@ -673,6 +678,7 @@ final class TakeLog {
     private var started = Date()
     private var token = 0
     private var entries: [String] = []
+    private var pauses: [(from: Date, to: Date?)] = []      // when the recording was paused; `to` is nil while it still is
 
     func start(take: URL, at date: Date, token: Int) {
         lock.lock()
@@ -682,6 +688,21 @@ final class TakeLog {
         started = date
         self.token = token
         entries = []
+        pauses = []
+    }
+
+    func pause(at date: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard file != nil, pauses.last.map({ $0.to != nil }) ?? true else { return }
+        pauses.append((from: date, to: nil))
+    }
+
+    func resume(at date: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let last = pauses.indices.last, pauses[last].to == nil else { return }
+        pauses[last].to = date
     }
 
     func finish(token: Int) {
@@ -690,13 +711,18 @@ final class TakeLog {
         guard token == self.token else { return }       // a newer take has started since
         file = nil
         entries = []
+        pauses = []
     }
 
     func record(began: Date, cue: Int, command: String, result: String, duration: Double) {
         lock.lock()
         defer { lock.unlock() }
         guard let file else { return }
-        let t = max(0, began.timeIntervalSince(started))
+        // A position in the recording: the time spent paused before this moment is not in the file.
+        let paused = pauses.reduce(0.0) { total, pause in
+            total + max(0, min(pause.to ?? began, began).timeIntervalSince(pause.from))
+        }
+        let t = max(0, began.timeIntervalSince(started) - paused)
         entries.append("{\"t\": \(Self.number(t, 3)), \"cue\": \(cue), \"command\": \(Self.quoted(command)), "
             + "\"result\": \(Self.quoted(result)), \"duration\": \(Self.number(duration, 2))}")
         let formatter = ISO8601DateFormatter()

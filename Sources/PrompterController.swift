@@ -9,6 +9,7 @@ struct LaunchOptions {
     var audioFile: String?       // run a recorded file through the recogniser instead of the microphone
     var logPath: String?
     var snapshotPath: String?    // render the window to a PNG, then keep running (or exit with --exit-after)
+    var snapshotAt: Double?      // seconds after launch for that picture (0.7 unless given)
     var cursor: Int?
     var frame: NSRect?
     var showToolbar = false
@@ -31,12 +32,15 @@ struct LaunchOptions {
     var pointerStyle: String?       // glide | instant
     var pointerSpeed: Double?
     var noRecordPointer = false     // screen recordings leave the pointer out
+    var cameraLayout: String?       // full | bubble | hidden: the camera picture a Screen + Camera take starts with
+    var during: String?             // "2=pause,4=resume,5=bubble": what to do, seconds into the --record take
 
     var isDebug: Bool {
         snapshotPath != nil || audioFile != nil || exitAfter != nil || scriptPath != nil || mode != nil
             || recordSeconds != nil || outputPath != nil || studioSnapshotPath != nil || noStudio || bubbleTest || marker
             || lint || actionsMode != nil || fireAll != nil || expectTitle != nil || audioRealtime
             || lead != nil || pointerStyle != nil || pointerSpeed != nil || noRecordPointer
+            || cameraLayout != nil || during != nil
     }
 
     static func parse(_ arguments: [String]) -> LaunchOptions {
@@ -52,6 +56,7 @@ struct LaunchOptions {
             case "--audio-file": options.audioFile = value()
             case "--log": options.logPath = value()
             case "--snapshot": options.snapshotPath = value()
+            case "--snapshot-at": options.snapshotAt = value().flatMap { Double($0) }
             case "--cursor": options.cursor = value().flatMap { Int($0) }
             case "--exit-after": options.exitAfter = value().flatMap { Double($0) }
             case "--frame":
@@ -83,6 +88,8 @@ struct LaunchOptions {
             case "--pointer": options.pointerStyle = value()
             case "--pointer-speed": options.pointerSpeed = value().flatMap { Double($0) }
             case "--no-record-pointer": options.noRecordPointer = true
+            case "--camera-layout": options.cameraLayout = value()
+            case "--during": options.during = value()
             default: break
             }
             i += 1
@@ -173,6 +180,7 @@ final class PrompterController: NSObject {
     private var showCues: Bool
     private var captureHidden: Bool
     private var clickThrough = false
+    private var trackingHeldForPause = false    // voice tracking was on when the recording was paused
     private var actionPassThrough = false       // a pointer command is on its way to something under the panel
     private var armedPassThrough = false        // actions are armed for real: the mouse goes through all that time
     private var lastHeard = ""
@@ -181,6 +189,9 @@ final class PrompterController: NSObject {
 
     /// Recording belongs to the app, not the panel; the panel's record button and hotkey ask for it.
     var onToggleRecording: (() -> Void)?
+    var onTogglePause: (() -> Void)?
+    var onToggleCameraFull: (() -> Void)?
+    var onToggleCameraShown: (() -> Void)?
     var onScriptChanged: (() -> Void)?
     var onVisibilityChanged: (() -> Void)?
 
@@ -222,14 +233,16 @@ final class PrompterController: NSObject {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isFloatingPanel = true
-        panel.level = .statusBar          // after isFloatingPanel, which would otherwise reset it to .floating
+        // After isFloatingPanel, which would otherwise reset it to .floating. Above the camera even when
+        // that fills the screen (CameraBubble.fullLevel), so the script can always be read.
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.becomesKeyOnlyIfNeeded = true
         panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
-        panel.minSize = NSSize(width: 480, height: 150)
-        panel.contentMinSize = NSSize(width: 480, height: 150)
+        panel.minSize = NSSize(width: 600, height: 150)         // room for every toolbar button
+        panel.contentMinSize = NSSize(width: 600, height: 150)
         applyCaptureVisibility()
         if !options.isDebug {
             panel.setFrameUsingName(Key.frameName)
@@ -239,6 +252,11 @@ final class PrompterController: NSObject {
                 return overlap.width >= 120 && overlap.height >= 60
             }
             if !reachable { panel.setFrame(frame, display: false) }
+            if panel.frame.width < panel.minSize.width {
+                var wider = panel.frame
+                wider.size.width = panel.minSize.width
+                panel.setFrame(wider, display: false)
+            }
             panel.setFrameAutosaveName(Key.frameName)
         }
 
@@ -293,8 +311,32 @@ final class PrompterController: NSObject {
         view.showToast(text, seconds: seconds)
     }
 
-    func setRecordingBadge(_ recording: Bool, elapsed: String) {
-        view.setRecording(recording, elapsed: elapsed)
+    func setRecordingBadge(_ recording: Bool, paused: Bool = false, elapsed: String) {
+        view.setRecording(recording, paused: paused, elapsed: elapsed)
+    }
+
+    /// The camera buttons in the toolbar; nil when this is not a Screen + Camera recording.
+    func setCameraLayout(_ layout: CameraLayout?) {
+        view.setCameraLayout(layout)
+    }
+
+    /// A paused take is on hold altogether: voice tracking stops with it, so nothing said in the
+    /// meantime moves the script or fires a cue, and starts again when the recording does.
+    func recordingPaused(_ paused: Bool) {
+        if paused {
+            trackingHeldForPause = speech.isActive
+            if speech.isActive { speech.stop() }
+        } else {
+            let held = trackingHeldForPause
+            trackingHeldForPause = false
+            if held, !speech.isActive { toggleListening() }
+        }
+        Log.write("recording \(paused ? "paused" : "resumed"); tracking \(speech.isActive ? "on" : "off")")
+    }
+
+    /// The take ended (perhaps while paused): tracking is left as it is.
+    func recordingEnded() {
+        trackingHeldForPause = false
     }
 
     /// The capture filter is built from the window list, which only reliably includes shareable
@@ -350,6 +392,9 @@ final class PrompterController: NSObject {
             ("H", kVK_ANSI_H, { [weak self] in self?.toggleVisible() }),
             ("T", kVK_ANSI_T, { [weak self] in self?.toggleClickThrough() }),
             ("S", kVK_ANSI_S, { [weak self] in self?.onToggleRecording?() }),
+            ("P", kVK_ANSI_P, { [weak self] in self?.onTogglePause?() }),
+            ("F", kVK_ANSI_F, { [weak self] in self?.onToggleCameraFull?() }),
+            ("C", kVK_ANSI_C, { [weak self] in self?.onToggleCameraShown?() }),
             ("A", kVK_ANSI_A, { [weak self] in self?.actions?.toggle() }),
             ("\u{2192}", kVK_RightArrow, { [weak self] in self?.actions?.fireNext() }),
         ]
@@ -390,6 +435,9 @@ final class PrompterController: NSObject {
         case .toggleClickThrough: toggleClickThrough()
         case .toggleCaptureHidden: toggleCaptureHidden()
         case .toggleRecording: onToggleRecording?()
+        case .togglePause: onTogglePause?()
+        case .toggleCameraFull: onToggleCameraFull?()
+        case .toggleCameraShown: onToggleCameraShown?()
         case .toggleActions: actions?.toggle()
         case .openFile: chooseFile()
         case .pasteScript: pasteScript()
@@ -668,7 +716,7 @@ final class PrompterController: NSObject {
         open.message = "Text, Markdown, Word, or a demo-studio script.json"
         open.allowsMultipleSelection = false
         open.canChooseDirectories = false
-        open.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        open.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
         NSApp.activate(ignoringOtherApps: true)
         open.begin { [weak self] response in
             guard response == .OK, let url = open.url else { return }
@@ -753,7 +801,7 @@ final class PrompterController: NSObject {
 
     private func runDebugHooks() {
         if let path = options.snapshotPath {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + (options.snapshotAt ?? 0.7)) { [weak self] in
                 guard let self, let png = self.view.snapshotPNG() else { return }
                 try? png.write(to: URL(fileURLWithPath: path))
                 Log.write("snapshot written")

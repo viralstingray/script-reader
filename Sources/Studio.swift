@@ -159,6 +159,9 @@ final class StudioController: NSObject, NSWindowDelegate {
     private var microphonePair = NSStackView()
     private var displayPair = NSStackView()
     private let recordButton = RecordButton(frame: .zero)
+    private let pauseButton = RecordButton(frame: .zero)
+    private let layoutControl = NSSegmentedControl()
+    private var layoutRow = NSStackView()
     private let timeLabel = NSTextField(labelWithString: "0:00")
     private let detailLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(wrappingLabelWithString: "")
@@ -238,6 +241,27 @@ final class StudioController: NSObject, NSWindowDelegate {
         modeControl.action = #selector(modeChanged)
         addRow(modeControl, fill: false)
 
+        // Screen + Camera only: where the camera picture starts. It can be changed while recording too.
+        let layoutLabel = NSTextField(labelWithString: "Camera picture")
+        layoutLabel.font = .systemFont(ofSize: 12)
+        layoutLabel.textColor = .secondaryLabelColor
+        layoutControl.segmentCount = CameraLayout.allCases.count
+        for (index, layout) in CameraLayout.allCases.enumerated() {
+            layoutControl.setLabel(layout.title, forSegment: index)
+            layoutControl.setWidth(96, forSegment: index)
+        }
+        layoutControl.trackingMode = .selectOne
+        layoutControl.controlSize = .small
+        layoutControl.font = .systemFont(ofSize: 12)
+        layoutControl.target = self
+        layoutControl.action = #selector(layoutChanged)
+        layoutControl.toolTip = "Full Screen: only your camera is recorded, the screen is not shown  (\u{2303}\u{2325}\u{2318}F switches)\n"
+            + "Bubble: the screen, with you in a corner\nHidden: the screen alone  (\u{2303}\u{2325}\u{2318}C switches)"
+        layoutRow = NSStackView(views: [layoutLabel, layoutControl])
+        layoutRow.spacing = 8
+        layoutRow.isHidden = true
+        addRow(layoutRow, fill: false)
+
         preview.translatesAutoresizingMaskIntoConstraints = false
         preview.heightAnchor.constraint(equalTo: preview.widthAnchor, multiplier: 9.0 / 16.0).isActive = true
         addRow(preview)
@@ -269,6 +293,12 @@ final class StudioController: NSObject, NSWindowDelegate {
         recordButton.action = #selector(recordPressed)
         recordButton.widthAnchor.constraint(equalToConstant: 140).isActive = true
         recordButton.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        pauseButton.target = self
+        pauseButton.action = #selector(pausePressed)
+        pauseButton.toolTip = "Pause or carry on  (\u{2303}\u{2325}\u{2318}P)"
+        pauseButton.widthAnchor.constraint(equalToConstant: 96).isActive = true
+        pauseButton.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        pauseButton.isHidden = true
         timeLabel.font = .monospacedDigitSystemFont(ofSize: 24, weight: .medium)
         timeLabel.textColor = .white
         detailLabel.font = .systemFont(ofSize: 12)
@@ -277,7 +307,7 @@ final class StudioController: NSObject, NSWindowDelegate {
         detailLabel.lineBreakMode = .byTruncatingTail
         detailLabel.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let recordRow = NSStackView(views: [recordButton, timeLabel, detailLabel])
+        let recordRow = NSStackView(views: [recordButton, pauseButton, timeLabel, detailLabel])
         recordRow.spacing = 14
         recordRow.alignment = .centerY
         addRow(recordRow)
@@ -438,6 +468,11 @@ final class StudioController: NSObject, NSWindowDelegate {
 
         modeControl.selectedSegment = RecordingMode.allCases.firstIndex(of: mode) ?? 0
         modeControl.isEnabled = idle
+        layoutControl.selectedSegment = CameraLayout.allCases.firstIndex(of: recording.cameraLayout) ?? 0
+        if layoutRow.isHidden != (mode != .both) {
+            layoutRow.isHidden = mode != .both
+            fitWindow()
+        }
         cameraPair.isHidden = !mode.usesCamera
         displayPair.isHidden = !mode.usesScreen
         [cameraPopup, microphonePopup, displayPopup].forEach { $0.isEnabled = idle }
@@ -452,12 +487,17 @@ final class StudioController: NSObject, NSWindowDelegate {
         case .recording: recordButton.set(title: "Stop", fill: grey, enabled: true)
         case .finishing: recordButton.set(title: "Saving\u{2026}", fill: grey, enabled: false)
         }
+        let paused = recording.isPaused
+        pauseButton.isHidden = phase != .recording
+        pauseButton.set(title: paused ? "Resume" : "Pause", fill: paused ? .systemOrange : grey, enabled: recording.canPause)
         timeLabel.stringValue = live ? RecordingCoordinator.clock(recording.elapsed) : "0:00"
-        timeLabel.textColor = live ? .systemRed : NSColor(white: 1, alpha: 0.45)
+        timeLabel.textColor = live ? (paused ? .systemOrange : .systemRed) : NSColor(white: 1, alpha: 0.45)
 
         if live {
             var text = "\(RecordingCoordinator.size(recording.bytesWritten)) written"
-            if let remaining = recording.remainingSeconds {
+            if paused {
+                text = "Paused \u{00B7} " + text
+            } else if let remaining = recording.remainingSeconds {
                 text += " \u{00B7} disk has room for about \(RecordingCoordinator.roughly(remaining)) more"
             }
             detailLabel.stringValue = text
@@ -469,7 +509,7 @@ final class StudioController: NSObject, NSWindowDelegate {
             hintLabel.stringValue = notice
             hintLabel.textColor = .labelColor
         } else {
-            hintLabel.stringValue = Self.hint(mode)
+            hintLabel.stringValue = Self.hint(mode, recording.cameraLayout)
             hintLabel.textColor = .secondaryLabelColor
         }
 
@@ -508,7 +548,11 @@ final class StudioController: NSObject, NSWindowDelegate {
         }
         guard actionsRow.isHidden == wanted else { return }
         actionsRow.isHidden = !wanted
-        // Fit the window to its content again, keeping the title bar where it is.
+        fitWindow()
+    }
+
+    /// Fits the window to its content again (a row has come or gone), keeping the title bar where it is.
+    private func fitWindow() {
         guard let content = window.contentView else { return }
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: content.fittingSize))
         frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
@@ -525,25 +569,45 @@ final class StudioController: NSObject, NSWindowDelegate {
             if let problem = recording.cameraProblem {
                 preview.showNote(symbol: "video.slash", title: "The camera isn\u{2019}t available", detail: problem,
                                  action: recording.cameraPermissionDenied ? "Open Privacy Settings" : nil)
+            } else if mode == .both, recording.cameraLayout == .hidden {
+                // Idle, a hidden camera is switched off, so there is nothing to wait for.
+                preview.showNote(symbol: "display", title: "Screen only, to begin with",
+                                 detail: "The camera stays out of the picture until you bring it in: \u{2303}\u{2325}\u{2318}C shows it, \u{2303}\u{2325}\u{2318}F makes it fill the screen. Both work while recording.")
             } else if !recording.cameraReady {
                 preview.showNote(symbol: "video", title: "Starting the camera\u{2026}", detail: "")
             } else if mode == .camera {
                 preview.showCamera(mirrored: true)
             } else {
-                preview.showNote(symbol: "pip", title: "Screen, with you in the corner",
-                                 detail: "Your camera is the round bubble on the screen. Drag it where you want it and right-click it to resize. It is the only part of Script Reader that is recorded.")
+                switch recording.cameraLayout {
+                case .full:
+                    // What will be recorded: the camera, and nothing of the screen.
+                    preview.showCamera(mirrored: true)
+                case .bubble:
+                    preview.showNote(symbol: "pip", title: "Screen, with you in the corner",
+                                     detail: "Your camera is the round bubble on the screen. Drag it where you want it and right-click it to resize. It is the only part of Script Reader that is recorded.")
+                case .hidden:
+                    preview.showNote(symbol: "display", title: "Screen only, to begin with",
+                                     detail: "The camera stays out of the picture until you bring it in: \u{2303}\u{2325}\u{2318}C shows it, \u{2303}\u{2325}\u{2318}F makes it fill the screen. Both work while recording.")
+                }
             }
         }
     }
 
-    private static func hint(_ mode: RecordingMode) -> String {
+    private static func hint(_ mode: RecordingMode, _ layout: CameraLayout) -> String {
         switch mode {
         case .camera:
-            return "Records your camera and microphone. Park the script panel just under the lens and read: your eyes stay on the camera. \u{2303}\u{2325}\u{2318}S starts and stops from anywhere."
+            return "Records your camera and microphone. Park the script panel just under the lens and read: your eyes stay on the camera. \u{2303}\u{2325}\u{2318}S starts and stops from anywhere, \u{2303}\u{2325}\u{2318}P pauses."
         case .screen:
-            return "This window steps aside when recording starts. Stop with \u{2303}\u{2325}\u{2318}S, the red timer in the menu bar, or the script panel\u{2019}s record button."
+            return "This window steps aside when recording starts. Stop with \u{2303}\u{2325}\u{2318}S, the red timer in the menu bar, or the script panel\u{2019}s record button. \u{2303}\u{2325}\u{2318}P pauses."
         case .both:
-            return "This window steps aside when recording starts; the camera bubble stays. Stop with \u{2303}\u{2325}\u{2318}S or the red timer in the menu bar."
+            switch layout {
+            case .full:
+                return "Starts with your camera filling the screen, so the screen itself is not shown. While recording, \u{2303}\u{2325}\u{2318}F switches to the bubble, \u{2303}\u{2325}\u{2318}C hides the camera, \u{2303}\u{2325}\u{2318}P pauses, \u{2303}\u{2325}\u{2318}S stops."
+            case .bubble:
+                return "This window steps aside when recording starts; the camera bubble stays. While recording, \u{2303}\u{2325}\u{2318}F makes the camera fill the screen, \u{2303}\u{2325}\u{2318}C hides it, \u{2303}\u{2325}\u{2318}P pauses, \u{2303}\u{2325}\u{2318}S stops."
+            case .hidden:
+                return "Starts with the screen alone. While recording, \u{2303}\u{2325}\u{2318}C brings the camera in, \u{2303}\u{2325}\u{2318}F makes it fill the screen, \u{2303}\u{2325}\u{2318}P pauses, \u{2303}\u{2325}\u{2318}S stops."
+            }
         }
     }
 
@@ -573,6 +637,13 @@ final class StudioController: NSObject, NSWindowDelegate {
     }
 
     @objc private func recordPressed() { recording.toggle() }
+    @objc private func pausePressed() { recording.togglePause() }
+
+    @objc private func layoutChanged() {
+        let index = layoutControl.selectedSegment
+        guard CameraLayout.allCases.indices.contains(index) else { return }
+        recording.setCameraLayout(CameraLayout.allCases[index])
+    }
 
     @objc private func playLast() {
         guard let url = recording.lastRecording else { return }

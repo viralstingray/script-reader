@@ -11,6 +11,9 @@ enum PrompterAction {
     case toggleClickThrough
     case toggleCaptureHidden
     case toggleRecording
+    case togglePause
+    case toggleCameraFull
+    case toggleCameraShown
     case toggleActions
     case openFile
     case pasteScript
@@ -124,6 +127,7 @@ final class PrompterView: NSView {
     private var lastTextAreaSize = NSSize.zero
     private var hovering = false
     private var toolbarPinned = false
+    private var shownCameraLayout: CameraLayout?
 
     private let accent = NSColor(srgbRed: 1.00, green: 0.80, blue: 0.16, alpha: 1)
     private let cueTint = NSColor(srgbRed: 0.42, green: 0.80, blue: 1.00, alpha: 1)
@@ -161,6 +165,9 @@ final class PrompterView: NSView {
     private var clickThroughButton: IconButton!
     private var captureButton: IconButton!
     private var recordButton: IconButton!
+    private var pauseButton: IconButton!
+    private var cameraFullButton: IconButton!
+    private var cameraShownButton: IconButton!
     private var editButton: IconButton!
 
     private var bodyFont: NSFont { NSFont.systemFont(ofSize: fontSize, weight: .semibold) }
@@ -316,6 +323,12 @@ final class PrompterView: NSView {
         actionsButton = button("bolt.slash", "Arm action cues  (\u{2303}\u{2325}\u{2318}A)", .toggleActions)
         clickThroughButton = button("cursorarrow.rays", "Click-through: let clicks pass to the app underneath  (\u{2303}\u{2325}\u{2318}T)", .toggleClickThrough)
         captureButton = button("eye.slash", "Hidden from screen recordings", .toggleCaptureHidden)
+        // These three are only there when they can do something: the camera pair in Screen + Camera
+        // recordings, pause while a take is running.
+        cameraShownButton = button("video", "Take the camera out of the picture  (\u{2303}\u{2325}\u{2318}C)", .toggleCameraShown)
+        cameraFullButton = button("arrow.up.left.and.arrow.down.right", "Camera fills the screen  (\u{2303}\u{2325}\u{2318}F)", .toggleCameraFull)
+        pauseButton = button("pause.circle", "Pause the recording  (\u{2303}\u{2325}\u{2318}P)", .togglePause)
+        [cameraShownButton, cameraFullButton, pauseButton].forEach { $0?.isHidden = true }
         recordButton = button("record.circle", "Record the screen without this window  (\u{2303}\u{2325}\u{2318}S)", .toggleRecording)
         let open = button("folder", "Open a script\u{2026}", .openFile)
         let paste = button("doc.on.clipboard", "Use the clipboard as the script", .pasteScript)
@@ -323,7 +336,8 @@ final class PrompterView: NSView {
         let quit = button("xmark", "Quit Script Reader", .quit)
 
         let stack = NSStackView(views: [stateLabel, heardLabel, micButton, top, previous, next, smaller, larger, opacity,
-                                        cuesButton, actionsButton, clickThroughButton, captureButton, recordButton,
+                                        cuesButton, actionsButton, clickThroughButton, captureButton,
+                                        cameraShownButton, cameraFullButton, pauseButton, recordButton,
                                         open, paste, editButton, quit])
         stack.orientation = .horizontal
         stack.alignment = .centerY
@@ -620,11 +634,36 @@ final class PrompterView: NSView {
                                        : "VISIBLE in screen recordings (click to hide)"
     }
 
-    func setRecording(_ recording: Bool, elapsed: String = "") {
-        recordButton.setSymbol(recording ? "stop.circle.fill" : "record.circle", tint: recording ? .systemRed : IconButton.normalTint)
+    func setRecording(_ recording: Bool, paused: Bool = false, elapsed: String = "") {
+        let live: NSColor = paused ? .systemOrange : .systemRed
+        recordButton.setSymbol(recording ? "stop.circle.fill" : "record.circle", tint: recording ? live : IconButton.normalTint)
+        recordButton.toolTip = recording ? "Stop and save the recording  (\u{2303}\u{2325}\u{2318}S)"
+                                         : "Record the screen without this window  (\u{2303}\u{2325}\u{2318}S)"
+        pauseButton.isHidden = !recording
+        pauseButton.toolTip = paused ? "Carry on recording  (\u{2303}\u{2325}\u{2318}P)" : "Pause the recording  (\u{2303}\u{2325}\u{2318}P)"
+        pauseButton.setSymbol(paused ? "play.circle.fill" : "pause.circle", tint: paused ? .systemOrange : IconButton.normalTint)
         recordingBadge.isHidden = !recording
-        recordingBadge.stringValue = recording ? "REC \(elapsed)" : ""
+        recordingBadge.textColor = live
+        recordingBadge.stringValue = recording ? "\(paused ? "PAUSED" : "REC") \(elapsed)" : ""
         needsLayout = true
+    }
+
+    /// The two camera buttons. `layout` is nil outside Screen + Camera recordings, where they have nothing to do.
+    func setCameraLayout(_ layout: CameraLayout?) {
+        guard layout != shownCameraLayout || cameraFullButton.isHidden != (layout == nil) else { return }
+        shownCameraLayout = layout
+        cameraFullButton.isHidden = layout == nil
+        cameraShownButton.isHidden = layout == nil
+        guard let layout else { return }
+        let full = layout == .full
+        cameraFullButton.toolTip = full ? "Camera back to the bubble, showing the screen  (\u{2303}\u{2325}\u{2318}F)"
+                                        : "Camera fills the screen: the screen itself is not shown  (\u{2303}\u{2325}\u{2318}F)"
+        cameraFullButton.setSymbol(full ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                                   tint: full ? accent : IconButton.normalTint)
+        let hidden = layout == .hidden
+        cameraShownButton.toolTip = hidden ? "Bring the camera back into the picture  (\u{2303}\u{2325}\u{2318}C)"
+                                           : "Take the camera out of the picture  (\u{2303}\u{2325}\u{2318}C)"
+        cameraShownButton.setSymbol(hidden ? "video.slash" : "video", tint: hidden ? .systemOrange : IconButton.normalTint)
     }
 
     /// The bolt in the toolbar, and a badge beside the REC badge that stays up for as long as actions are armed.
